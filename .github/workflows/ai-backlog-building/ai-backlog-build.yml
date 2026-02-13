@@ -1,0 +1,418 @@
+# .github/workflows/ai-backlog-building/ai-backlog-build.yml
+# Security note: All user-controlled content (issue body/title) is fetched via
+# gh CLI and saved to temp files. No github.event.issue.* in run: blocks.
+name: AI Backlog Build Stories
+
+on:
+  workflow_call:
+    inputs:
+      issue_number:
+        required: true
+        type: number
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  build:
+    name: Build User Stories
+    runs-on: self-hosted
+
+    env:
+      ISSUE_NUMBER: ${{ inputs.issue_number }}
+      GH_REPO: ${{ github.repository }}
+      REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Configure git for commits
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+      - name: Check for ai:cancel label
+        run: |
+          LABELS=$(gh issue view "$ISSUE_NUMBER" --repo "$GH_REPO" --json labels -q '.labels[].name')
+          if echo "$LABELS" | grep -q "ai:cancel"; then
+            echo "⛔ Pipeline cancelled by human"
+            gh issue comment "$ISSUE_NUMBER" --repo "$GH_REPO" \
+              --body "⛔ Backlog pipeline cancelled — \`ai:cancel\` label detected."
+            exit 0
+          fi
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Get issue details
+        id: issue
+        run: |
+          ISSUE_JSON=$(gh issue view "$ISSUE_NUMBER" --repo "$GH_REPO" --json title,body,url)
+          ISSUE_TITLE=$(echo "$ISSUE_JSON" | jq -r '.title')
+          ISSUE_URL=$(echo "$ISSUE_JSON" | jq -r '.url')
+
+          {
+            echo "title<<EOF"
+            echo "$ISSUE_TITLE"
+            echo "EOF"
+            echo "url=$ISSUE_URL"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "$ISSUE_JSON" | jq -r '.body' > /tmp/issue-body-approved.txt
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Slack thread_ts from body
+        id: slack-thread
+        run: |
+          source .github/workflows/scripts/lib/pipeline-lib.sh
+          SLACK_THREAD_TS=$(extract_slack_thread_ts "$(cat /tmp/issue-body-approved.txt)")
+          echo "ts=$SLACK_THREAD_TS" >> "$GITHUB_OUTPUT"
+
+      - name: Clean up Phase 1 labels
+        run: |
+          gh issue edit "$ISSUE_NUMBER" --repo "$GH_REPO" \
+            --remove-label "ai:backlog-survey-review" || true
+          gh issue edit "$ISSUE_NUMBER" --repo "$GH_REPO" \
+            --remove-label "ai:backlog-survey-approved" || true
+          gh issue edit "$ISSUE_NUMBER" --repo "$GH_REPO" \
+            --remove-label "ai:backlog-survey-enhance" || true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Add ai:backlog-building label
+        run: |
+          gh issue edit "$ISSUE_NUMBER" --repo "$GH_REPO" --add-label "ai:backlog-building"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Generate branch name
+        id: branch
+        run: |
+          source .github/workflows/scripts/lib/pipeline-lib.sh
+          ISSUE_TITLE=$(gh issue view "$ISSUE_NUMBER" --repo "$GH_REPO" --json title -q '.title')
+          SLUG=$(generate_slug "$ISSUE_TITLE")
+          BRANCH_NAME="backlog/$ISSUE_NUMBER-$SLUG"
+          echo "name=$BRANCH_NAME" >> "$GITHUB_OUTPUT"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Clean up existing branch if present
+        run: |
+          BRANCH_NAME="${{ steps.branch.outputs.name }}"
+          if git ls-remote --heads origin "$BRANCH_NAME" | grep -q "$BRANCH_NAME"; then
+            echo "🧹 Found existing remote branch, cleaning up..."
+            git push origin --delete "$BRANCH_NAME" || true
+          fi
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create branch from develop
+        run: |
+          git fetch origin develop
+          git checkout -b "${{ steps.branch.outputs.name }}" origin/develop
+
+      - name: Notify Slack - Build Started
+        uses: slackapi/slack-github-action@v1.27.0
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          ISSUE_URL: ${{ steps.issue.outputs.url }}
+        with:
+          channel-id: ${{ secrets.SLACK_CHANNEL_ID }}
+          payload: |
+            {
+              "thread_ts": "${{ steps.slack-thread.outputs.ts }}",
+              "text": "[Backlog Build] User Story Generation Started",
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "[Backlog Build] :pencil: User Story Generation Started"
+                  }
+                },
+                {
+                  "type": "section",
+                  "fields": [
+                    {
+                      "type": "mrkdwn",
+                      "text": "*Issue:*\n<${{ env.ISSUE_URL }}|#${{ env.ISSUE_NUMBER }}>"
+                    },
+                    {
+                      "type": "mrkdwn",
+                      "text": "*Branch:*\n`${{ steps.branch.outputs.name }}`"
+                    }
+                  ]
+                }
+              ]
+            }
+
+      - name: Prepare Claude context files
+        run: |
+          cp .claude/CLAUDE.md /tmp/claude-md.txt 2>/dev/null || echo "(no CLAUDE.md)" > /tmp/claude-md.txt
+
+          find . -type f \( -name "*.ts" -o -name "*.tsx" -o -name "*.py" -o -name "*.go" \
+            -o -name "*.js" -o -name "*.jsx" -o -name "*.css" -o -name "*.html" \) \
+            -not -path "*/node_modules/*" -not -path "*/dist/*" -not -path "*/.git/*" \
+            > /tmp/codebase-tree.txt
+
+          mkdir -p "docs/stories/${ISSUE_NUMBER}"
+
+      - name: Run Claude story generation
+        run: |
+          STORY_DIR="docs/stories/${ISSUE_NUMBER}"
+
+          cat > /tmp/claude-build-prompt.txt << PROMPT_EOF
+          You are a senior product manager analyzing a codebase to generate user stories
+          for a development backlog.
+
+          Read the approved survey from: /tmp/issue-body-approved.txt
+          Read the project context from: /tmp/claude-md.txt
+          Read the codebase structure from: /tmp/codebase-tree.txt
+
+          Based on the survey answers, analyze the codebase and generate user stories.
+
+          FOR EACH STORY:
+          Create a separate markdown file in ${STORY_DIR}/ using this exact template:
+
+          # [Concise Story Title]
+
+          **As a** [role], **I want** [goal], **so that** [benefit]
+
+          ## Acceptance Criteria
+
+          - [ ] [Specific, testable criterion]
+          - [ ] [Specific, testable criterion]
+
+          ## Details
+
+          - **Priority:** [P0|P1|P2|P3]
+          - **Effort:** [S|M|L|XL]
+          - **Type:** [bug|enhancement|chore|refactor]
+          - **Related Files:** [comma-separated file paths from the codebase]
+
+          ## Notes
+
+          [Context from the codebase analysis that explains why this story matters]
+
+          NAMING: Number files sequentially: 01-short-slug.md, 02-short-slug.md, etc.
+          Order stories by priority (P0 first, P3 last).
+
+          CONSTRAINTS:
+          - Maximum 20 stories
+          - Each story must be independently actionable (one GitHub issue = one story)
+          - "Related Files" must reference actual files found in the codebase
+          - Acceptance criteria must be specific and testable, not vague
+          - Do NOT group into epics — each story stands alone
+          - Do NOT create or modify any source code
+
+          IMPORTANT: Write each file directly using the Write tool.
+          After writing all files, output ONLY a JSON summary:
+          {
+            "story_count": N,
+            "files": ["${STORY_DIR}/01-slug.md"],
+            "priority_breakdown": {"P0": N, "P1": N, "P2": N, "P3": N}
+          }
+          PROMPT_EOF
+
+          claude -p "$(cat /tmp/claude-build-prompt.txt)" --dangerously-skip-permissions \
+            > /tmp/claude-build-output.txt 2>&1
+
+          # Verify at least one story file was created
+          STORY_COUNT=$(find "$STORY_DIR" -name "*.md" -type f | wc -l | tr -d ' ')
+          if [ "$STORY_COUNT" -eq 0 ]; then
+            echo "⚠️ No story files created by Claude, saving output for review"
+            cp /tmp/claude-build-output.txt "$STORY_DIR/00-generation-output.md"
+          fi
+          echo "✅ Generated $STORY_COUNT story files"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Commit and push story files
+        run: |
+          git add "docs/stories/${ISSUE_NUMBER}/"
+          git commit -m "docs: add user stories for backlog #$ISSUE_NUMBER"
+          git push -u origin "${{ steps.branch.outputs.name }}"
+
+      - name: Update issue body with links and branch
+        run: |
+          BRANCH_NAME="${{ steps.branch.outputs.name }}"
+          STORY_DIR="docs/stories/${ISSUE_NUMBER}"
+
+          # Build story file links
+          STORY_LINKS=""
+          for story_file in "$STORY_DIR"/*.md; do
+            [ -f "$story_file" ] || continue
+            FILENAME=$(basename "$story_file")
+            TITLE=$(sed -n 's/^# //p' "$story_file" | head -1)
+            LINK="$REPO_URL/blob/$BRANCH_NAME/$story_file"
+            STORY_LINKS="${STORY_LINKS}| [$FILENAME]($LINK) | $TITLE |\n"
+          done
+
+          # Read current body via gh CLI (safe)
+          gh issue view "$ISSUE_NUMBER" --repo "$GH_REPO" --json body -q '.body' \
+            > /tmp/current-body.txt
+
+          CURRENT_BODY=$(cat /tmp/current-body.txt)
+
+          # Add branch HTML comment if not present
+          if ! echo "$CURRENT_BODY" | grep -q "<!-- branch:"; then
+            {
+              echo "<!-- branch:${BRANCH_NAME} -->"
+              echo "$CURRENT_BODY"
+            } > /tmp/updated-body.md
+          else
+            echo "$CURRENT_BODY" > /tmp/updated-body.md
+          fi
+
+          # Update pipeline status table
+          sed -i '' \
+            -e "s/| 1\. Survey | .* |/| 1. Survey | ✅ Approved | -- |/" \
+            /tmp/updated-body.md 2>/dev/null || true
+
+          STORY_COUNT=$(find "$STORY_DIR" -name "*.md" -type f | wc -l | tr -d ' ')
+          sed -i '' \
+            -e "s/| 2\. User Stories | .* |/| 2. User Stories | 🔄 In Review | ${STORY_COUNT} stories |/" \
+            /tmp/updated-body.md 2>/dev/null || true
+
+          gh issue edit "$ISSUE_NUMBER" --repo "$GH_REPO" --body-file /tmp/updated-body.md
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Post stories summary comment
+        run: |
+          BRANCH_NAME="${{ steps.branch.outputs.name }}"
+          STORY_DIR="docs/stories/${ISSUE_NUMBER}"
+
+          {
+            echo "## 📋 User Stories Generated"
+            echo ""
+            echo "**Branch:** \`$BRANCH_NAME\`"
+            echo ""
+            echo "| File | Story |"
+            echo "|------|-------|"
+          } > /tmp/stories-comment.md
+
+          for story_file in "$STORY_DIR"/*.md; do
+            [ -f "$story_file" ] || continue
+            FILENAME=$(basename "$story_file")
+            TITLE=$(sed -n 's/^# //p' "$story_file" | head -1)
+            LINK="$REPO_URL/blob/$BRANCH_NAME/$story_file"
+            echo "| [$FILENAME]($LINK) | $TITLE |" >> /tmp/stories-comment.md
+          done
+
+          {
+            echo ""
+            echo "---"
+            echo "**Next steps:**"
+            echo "- Review the story files on the branch"
+            echo "- Post comments on this issue with feedback"
+            echo "- When satisfied, add the \`ai:backlog-stories-approved\` label to create issues"
+          } >> /tmp/stories-comment.md
+
+          gh issue comment "$ISSUE_NUMBER" --repo "$GH_REPO" --body-file /tmp/stories-comment.md
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Remove ai:backlog-building, add ai:backlog-stories-review
+        run: |
+          gh issue edit "$ISSUE_NUMBER" --repo "$GH_REPO" \
+            --remove-label "ai:backlog-building" || true
+          gh issue edit "$ISSUE_NUMBER" --repo "$GH_REPO" \
+            --add-label "ai:backlog-stories-review"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Notify Slack - Stories Ready
+        uses: slackapi/slack-github-action@v1.27.0
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          ISSUE_URL: ${{ steps.issue.outputs.url }}
+        with:
+          channel-id: ${{ secrets.SLACK_CHANNEL_ID }}
+          payload: |
+            {
+              "thread_ts": "${{ steps.slack-thread.outputs.ts }}",
+              "text": "[Backlog Build] User Stories Ready for Review",
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "[Backlog Build] :pencil: User Stories Generated — awaiting review"
+                  }
+                },
+                {
+                  "type": "section",
+                  "fields": [
+                    {
+                      "type": "mrkdwn",
+                      "text": "*Branch:*\n`${{ steps.branch.outputs.name }}`"
+                    },
+                    {
+                      "type": "mrkdwn",
+                      "text": "*Issue:*\n<${{ env.ISSUE_URL }}|#${{ env.ISSUE_NUMBER }}>"
+                    }
+                  ]
+                },
+                {
+                  "type": "context",
+                  "elements": [
+                    {
+                      "type": "mrkdwn",
+                      "text": "Post comments with feedback, or add `ai:backlog-stories-approved` to create issues"
+                    }
+                  ]
+                }
+              ]
+            }
+
+      - name: Handle failure
+        if: failure()
+        run: |
+          gh issue edit "$ISSUE_NUMBER" --repo "$GH_REPO" \
+            --remove-label "ai:backlog-building" || true
+          gh issue edit "$ISSUE_NUMBER" --repo "$GH_REPO" \
+            --add-label "ai:needs-human-review" || true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Notify Slack - Failure
+        if: failure()
+        uses: slackapi/slack-github-action@v1.27.0
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          WORKFLOW_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        with:
+          channel-id: ${{ secrets.SLACK_CHANNEL_ID }}
+          payload: |
+            {
+              "thread_ts": "${{ steps.slack-thread.outputs.ts }}",
+              "text": "[Backlog Build] Story Generation Failed",
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "[Backlog Build] :x: Story Generation Failed"
+                  }
+                },
+                {
+                  "type": "actions",
+                  "elements": [
+                    {
+                      "type": "button",
+                      "text": {
+                        "type": "plain_text",
+                        "text": "View Workflow"
+                      },
+                      "url": "${{ env.WORKFLOW_URL }}",
+                      "style": "danger"
+                    }
+                  ]
+                }
+              ]
+            }

@@ -1,0 +1,426 @@
+# .github/workflows/ai-blackbox-testing/ai-blackbox-explore.yml
+# Security note: All user-controlled content (issue body/title) is fetched via
+# gh CLI and saved to temp files. No github.event.issue.* in run: blocks.
+name: AI Blackbox Explore
+
+on:
+  workflow_call:
+    inputs:
+      issue_number:
+        required: true
+        type: number
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  explore:
+    name: Exploratory Testing
+    runs-on: self-hosted
+
+    env:
+      ISSUE_NUMBER: ${{ inputs.issue_number }}
+      GH_REPO: ${{ github.repository }}
+      REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Configure git for commits
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+      - name: Check for ai:cancel label
+        run: |
+          LABELS=$(gh issue view "$ISSUE_NUMBER" --repo "$GH_REPO" --json labels -q '.labels[].name')
+          if echo "$LABELS" | grep -q "ai:cancel"; then
+            echo "⛔ Pipeline cancelled by human"
+            gh issue comment "$ISSUE_NUMBER" --repo "$GH_REPO" \
+              --body "⛔ Blackbox testing pipeline cancelled — \`ai:cancel\` label detected."
+            exit 0
+          fi
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Get issue details
+        id: issue
+        run: |
+          ISSUE_JSON=$(gh issue view "$ISSUE_NUMBER" --repo "$GH_REPO" --json title,body,url)
+          ISSUE_TITLE=$(echo "$ISSUE_JSON" | jq -r '.title')
+          ISSUE_URL=$(echo "$ISSUE_JSON" | jq -r '.url')
+
+          {
+            echo "title<<EOF"
+            echo "$ISSUE_TITLE"
+            echo "EOF"
+            echo "url=$ISSUE_URL"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "$ISSUE_JSON" | jq -r '.body' > /tmp/issue-body-approved.txt
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Slack thread_ts from body
+        id: slack-thread
+        run: |
+          source .github/workflows/scripts/lib/pipeline-lib.sh
+          SLACK_THREAD_TS=$(extract_slack_thread_ts "$(cat /tmp/issue-body-approved.txt)")
+          echo "ts=$SLACK_THREAD_TS" >> "$GITHUB_OUTPUT"
+
+      - name: Clean up Phase 1 labels
+        run: |
+          gh issue edit "$ISSUE_NUMBER" --repo "$GH_REPO" \
+            --remove-label "ai:blackbox-survey-review" || true
+          gh issue edit "$ISSUE_NUMBER" --repo "$GH_REPO" \
+            --remove-label "ai:blackbox-survey-approved" || true
+          gh issue edit "$ISSUE_NUMBER" --repo "$GH_REPO" \
+            --remove-label "ai:blackbox-survey-enhance" || true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Add ai:blackbox-exploring label
+        run: |
+          gh issue edit "$ISSUE_NUMBER" --repo "$GH_REPO" --add-label "ai:blackbox-exploring"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Generate branch name
+        id: branch
+        run: |
+          source .github/workflows/scripts/lib/pipeline-lib.sh
+          ISSUE_TITLE=$(gh issue view "$ISSUE_NUMBER" --repo "$GH_REPO" --json title -q '.title')
+          SLUG=$(generate_slug "$ISSUE_TITLE")
+          BRANCH_NAME="blackbox/$ISSUE_NUMBER-$SLUG"
+          echo "name=$BRANCH_NAME" >> "$GITHUB_OUTPUT"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Clean up existing branch if present
+        run: |
+          BRANCH_NAME="${{ steps.branch.outputs.name }}"
+          if git ls-remote --heads origin "$BRANCH_NAME" | grep -q "$BRANCH_NAME"; then
+            echo "🧹 Found existing remote branch, cleaning up..."
+            git push origin --delete "$BRANCH_NAME" || true
+          fi
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create branch from develop
+        run: |
+          git fetch origin develop
+          git checkout -b "${{ steps.branch.outputs.name }}" origin/develop
+
+      - name: Notify Slack - Exploration Started
+        uses: slackapi/slack-github-action@v1.27.0
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          ISSUE_URL: ${{ steps.issue.outputs.url }}
+        with:
+          channel-id: ${{ secrets.SLACK_CHANNEL_ID }}
+          payload: |
+            {
+              "thread_ts": "${{ steps.slack-thread.outputs.ts }}",
+              "text": "[Blackbox Explore] Exploratory Testing Started",
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "[Blackbox Explore] :detective: Exploratory Testing Started"
+                  }
+                },
+                {
+                  "type": "section",
+                  "fields": [
+                    {
+                      "type": "mrkdwn",
+                      "text": "*Issue:*\n<${{ env.ISSUE_URL }}|#${{ env.ISSUE_NUMBER }}>"
+                    },
+                    {
+                      "type": "mrkdwn",
+                      "text": "*Branch:*\n`${{ steps.branch.outputs.name }}`"
+                    }
+                  ]
+                }
+              ]
+            }
+
+      - name: Prepare findings directory
+        run: |
+          mkdir -p "docs/tests/${ISSUE_NUMBER}"
+
+      - name: Run Claude exploratory testing
+        run: |
+          FINDINGS_DIR="docs/tests/${ISSUE_NUMBER}"
+
+          cat > /tmp/claude-explore-prompt.txt << PROMPT_EOF
+          You are a QA tester performing exploratory blackbox testing.
+          You know NOTHING about the application's source code or internals.
+          You must test the application purely from the outside, like a real user.
+
+          Read the approved survey from: /tmp/issue-body-approved.txt
+
+          SETUP:
+          1. Start the dev environment using the command specified in the survey answers
+          2. Wait for it to be ready (check the base URL responds with curl)
+          3. Use the seed data credentials from the survey to authenticate if needed
+
+          EXPLORATION:
+          For each focus area described in the survey:
+          1. Try the happy path first (normal usage)
+          2. Try invalid or empty inputs
+          3. Try boundary values (very long strings, zero, negative numbers)
+          4. Try unauthorized access (access without login, access other users' data)
+          5. Check error messages (are they helpful? do they leak internal details?)
+          6. Check response codes and headers
+          7. Try unexpected sequences (e.g., submit form twice, skip steps)
+
+          FOR EACH FINDING (actual bugs, security issues, or UX problems):
+          Write a markdown file to ${FINDINGS_DIR}/<NN>-<short-slug>.md using this template:
+
+          # [Finding Title]
+
+          ## Summary
+
+          [Brief description of the issue found]
+
+          ## Steps to Reproduce
+
+          1. [Step 1]
+          2. [Step 2]
+          3. [Step 3]
+
+          ## Expected Behavior
+
+          [What should happen]
+
+          ## Actual Behavior
+
+          [What actually happens]
+
+          ## Details
+
+          - **Severity:** [Critical|High|Medium|Low]
+          - **Type:** [bug|security|performance|usability]
+          - **Endpoint/Page:** [the URL or endpoint tested]
+          - **Status Code:** [HTTP status if applicable]
+
+          ## Evidence
+
+          [Response snippet, error message, curl command and output]
+
+          NAMING: Number files sequentially: 01-short-slug.md, 02-short-slug.md, etc.
+          Order findings by severity (Critical first, Low last).
+
+          CONSTRAINTS:
+          - Do NOT read or analyze source code — you are a blackbox tester
+          - Do NOT modify any application files
+          - Use curl for API testing
+          - Only write findings for actual issues — do NOT write files for things that work correctly
+          - Maximum 20 findings per round
+          - Stop the dev environment when done
+
+          IMPORTANT: Write each finding file directly using the Write tool.
+          After writing all findings, stop the dev environment and output ONLY a JSON summary:
+          {
+            "findings_count": N,
+            "files": ["${FINDINGS_DIR}/01-slug.md"],
+            "severity_breakdown": {"Critical": N, "High": N, "Medium": N, "Low": N}
+          }
+          PROMPT_EOF
+
+          claude -p "$(cat /tmp/claude-explore-prompt.txt)" --dangerously-skip-permissions \
+            > /tmp/claude-explore-output.txt 2>&1
+
+          FINDINGS_COUNT=$(find "$FINDINGS_DIR" -name "*.md" -type f | wc -l | tr -d ' ')
+          if [ "$FINDINGS_COUNT" -eq 0 ]; then
+            echo "ℹ️ No findings — application passed all exploratory tests"
+            {
+              echo "# No Issues Found"
+              echo ""
+              echo "Exploratory testing completed with no bugs or issues discovered."
+              echo "All tested areas behaved as expected."
+            } > "$FINDINGS_DIR/00-no-issues-found.md"
+          fi
+          echo "✅ Exploration complete: $FINDINGS_COUNT finding(s)"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Commit and push findings
+        run: |
+          git add "docs/tests/${ISSUE_NUMBER}/"
+          git commit -m "test: add blackbox testing findings for #$ISSUE_NUMBER"
+          git push -u origin "${{ steps.branch.outputs.name }}"
+
+      - name: Update issue body with links and branch
+        run: |
+          BRANCH_NAME="${{ steps.branch.outputs.name }}"
+          FINDINGS_DIR="docs/tests/${ISSUE_NUMBER}"
+
+          gh issue view "$ISSUE_NUMBER" --repo "$GH_REPO" --json body -q '.body' \
+            > /tmp/current-body.txt
+
+          CURRENT_BODY=$(cat /tmp/current-body.txt)
+
+          if ! echo "$CURRENT_BODY" | grep -q "<!-- branch:"; then
+            {
+              echo "<!-- branch:${BRANCH_NAME} -->"
+              echo "$CURRENT_BODY"
+            } > /tmp/updated-body.md
+          else
+            echo "$CURRENT_BODY" > /tmp/updated-body.md
+          fi
+
+          sed -i '' \
+            -e "s/| 1\. Survey | .* |/| 1. Survey | ✅ Approved | -- |/" \
+            /tmp/updated-body.md 2>/dev/null || true
+
+          FINDINGS_COUNT=$(find "$FINDINGS_DIR" -name "*.md" -type f | wc -l | tr -d ' ')
+          sed -i '' \
+            -e "s/| 2\. Explore & Test | .* |/| 2. Explore \& Test | 🔄 In Review | ${FINDINGS_COUNT} finding(s) |/" \
+            /tmp/updated-body.md 2>/dev/null || true
+
+          gh issue edit "$ISSUE_NUMBER" --repo "$GH_REPO" --body-file /tmp/updated-body.md
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Post findings summary comment
+        run: |
+          BRANCH_NAME="${{ steps.branch.outputs.name }}"
+          FINDINGS_DIR="docs/tests/${ISSUE_NUMBER}"
+
+          {
+            echo "## 🔍 Exploratory Testing Findings"
+            echo ""
+            echo "**Branch:** \`$BRANCH_NAME\`"
+            echo ""
+            echo "| File | Finding | Severity |"
+            echo "|------|---------|----------|"
+          } > /tmp/findings-comment.md
+
+          for finding_file in "$FINDINGS_DIR"/*.md; do
+            [ -f "$finding_file" ] || continue
+            FILENAME=$(basename "$finding_file")
+            TITLE=$(sed -n 's/^# //p' "$finding_file" | head -1)
+            SEVERITY=$(grep -oP '^\- \*\*Severity:\*\* \K.*' "$finding_file" | head -1)
+            LINK="$REPO_URL/blob/$BRANCH_NAME/$finding_file"
+            echo "| [$FILENAME]($LINK) | $TITLE | $SEVERITY |" >> /tmp/findings-comment.md
+          done
+
+          {
+            echo ""
+            echo "---"
+            echo "**Next steps:**"
+            echo "- Review the finding files on the branch"
+            echo "- Post comments on this issue with feedback"
+            echo "- When satisfied, add the \`ai:blackbox-findings-approved\` label to create issues"
+          } >> /tmp/findings-comment.md
+
+          gh issue comment "$ISSUE_NUMBER" --repo "$GH_REPO" --body-file /tmp/findings-comment.md
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Remove ai:blackbox-exploring, add ai:blackbox-findings-review
+        run: |
+          gh issue edit "$ISSUE_NUMBER" --repo "$GH_REPO" \
+            --remove-label "ai:blackbox-exploring" || true
+          gh issue edit "$ISSUE_NUMBER" --repo "$GH_REPO" \
+            --add-label "ai:blackbox-findings-review"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Notify Slack - Findings Ready
+        uses: slackapi/slack-github-action@v1.27.0
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          ISSUE_URL: ${{ steps.issue.outputs.url }}
+        with:
+          channel-id: ${{ secrets.SLACK_CHANNEL_ID }}
+          payload: |
+            {
+              "thread_ts": "${{ steps.slack-thread.outputs.ts }}",
+              "text": "[Blackbox Explore] Findings Ready for Review",
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "[Blackbox Explore] :detective: Findings Ready — awaiting review"
+                  }
+                },
+                {
+                  "type": "section",
+                  "fields": [
+                    {
+                      "type": "mrkdwn",
+                      "text": "*Branch:*\n`${{ steps.branch.outputs.name }}`"
+                    },
+                    {
+                      "type": "mrkdwn",
+                      "text": "*Issue:*\n<${{ env.ISSUE_URL }}|#${{ env.ISSUE_NUMBER }}>"
+                    }
+                  ]
+                },
+                {
+                  "type": "context",
+                  "elements": [
+                    {
+                      "type": "mrkdwn",
+                      "text": "Post comments with feedback, or add `ai:blackbox-findings-approved` to create issues"
+                    }
+                  ]
+                }
+              ]
+            }
+
+      - name: Handle failure
+        if: failure()
+        run: |
+          gh issue edit "$ISSUE_NUMBER" --repo "$GH_REPO" \
+            --remove-label "ai:blackbox-exploring" || true
+          gh issue edit "$ISSUE_NUMBER" --repo "$GH_REPO" \
+            --add-label "ai:needs-human-review" || true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Notify Slack - Failure
+        if: failure()
+        uses: slackapi/slack-github-action@v1.27.0
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          WORKFLOW_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        with:
+          channel-id: ${{ secrets.SLACK_CHANNEL_ID }}
+          payload: |
+            {
+              "thread_ts": "${{ steps.slack-thread.outputs.ts }}",
+              "text": "[Blackbox Explore] Exploration Failed",
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "[Blackbox Explore] :x: Exploration Failed"
+                  }
+                },
+                {
+                  "type": "actions",
+                  "elements": [
+                    {
+                      "type": "button",
+                      "text": {
+                        "type": "plain_text",
+                        "text": "View Workflow"
+                      },
+                      "url": "${{ env.WORKFLOW_URL }}",
+                      "style": "danger"
+                    }
+                  ]
+                }
+              ]
+            }

@@ -1,0 +1,320 @@
+# .github/workflows/ai-blackbox-testing/ai-blackbox-enhance.yml
+# Security: Comment body fetched via gh API to temp file (not interpolated).
+name: AI Blackbox Findings Feedback
+
+on:
+  workflow_call:
+    inputs:
+      issue_number:
+        required: true
+        type: number
+      comment_id:
+        required: true
+        type: number
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  respond:
+    name: Process Findings Feedback
+    runs-on: self-hosted
+
+    env:
+      ISSUE_NUMBER: ${{ inputs.issue_number }}
+      GH_REPO: ${{ github.repository }}
+      COMMENT_ID: ${{ inputs.comment_id }}
+      REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Configure git for commits
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+      - name: Check for ai:cancel label
+        run: |
+          LABELS=$(gh issue view "$ISSUE_NUMBER" --repo "$GH_REPO" --json labels -q '.labels[].name')
+          if echo "$LABELS" | grep -q "ai:cancel"; then
+            echo "⛔ Pipeline cancelled"
+            exit 0
+          fi
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Get issue details and extract branch
+        id: issue
+        run: |
+          ISSUE_JSON=$(gh issue view "$ISSUE_NUMBER" --repo "$GH_REPO" --json body,url)
+          ISSUE_URL=$(echo "$ISSUE_JSON" | jq -r '.url')
+          echo "url=$ISSUE_URL" >> "$GITHUB_OUTPUT"
+
+          echo "$ISSUE_JSON" | jq -r '.body' > /tmp/issue-body.txt
+
+          source .github/workflows/scripts/lib/pipeline-lib.sh
+          BRANCH_NAME=$(extract_branch_name "$(cat /tmp/issue-body.txt)")
+          echo "branch=$BRANCH_NAME" >> "$GITHUB_OUTPUT"
+
+          if [ -z "$BRANCH_NAME" ]; then
+            echo "❌ No branch name found in issue body"
+            exit 1
+          fi
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Slack thread_ts
+        id: slack-thread
+        run: |
+          source .github/workflows/scripts/lib/pipeline-lib.sh
+          SLACK_THREAD_TS=$(extract_slack_thread_ts "$(cat /tmp/issue-body.txt)")
+          echo "ts=$SLACK_THREAD_TS" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout feature branch
+        run: |
+          BRANCH_NAME="${{ steps.issue.outputs.branch }}"
+          git fetch origin "$BRANCH_NAME"
+          git checkout "$BRANCH_NAME"
+
+      - name: Get comment body and discussion context
+        run: |
+          gh api "repos/$GH_REPO/issues/comments/$COMMENT_ID" \
+            --jq '.body' > /tmp/human-feedback.txt
+
+          gh issue view "$ISSUE_NUMBER" --repo "$GH_REPO" --json comments \
+            -q '.comments[-5:][].body' > /tmp/discussion-context.txt
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: List current finding files
+        id: findings
+        run: |
+          FINDINGS_DIR="docs/tests/${ISSUE_NUMBER}"
+          echo "dir=$FINDINGS_DIR" >> "$GITHUB_OUTPUT"
+          if [ -d "$FINDINGS_DIR" ]; then
+            echo "count=$(find "$FINDINGS_DIR" -maxdepth 1 -name "*.md" -type f | wc -l | tr -d ' ')" >> "$GITHUB_OUTPUT"
+          else
+            echo "count=0" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Notify Slack - Processing Feedback
+        uses: slackapi/slack-github-action@v1.27.0
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          ISSUE_URL: ${{ steps.issue.outputs.url }}
+        with:
+          channel-id: ${{ secrets.SLACK_CHANNEL_ID }}
+          payload: |
+            {
+              "thread_ts": "${{ steps.slack-thread.outputs.ts }}",
+              "text": "[Blackbox Explore] Processing Feedback",
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "[Blackbox Explore] :arrows_counterclockwise: Processing findings feedback"
+                  }
+                },
+                {
+                  "type": "context",
+                  "elements": [
+                    {
+                      "type": "mrkdwn",
+                      "text": "Updating findings based on review comments • <${{ env.ISSUE_URL }}|View Issue>"
+                    }
+                  ]
+                }
+              ]
+            }
+
+      - name: Run Claude with feedback
+        run: |
+          FINDINGS_DIR="${{ steps.findings.outputs.dir }}"
+
+          FILE_LISTING=$(ls "$FINDINGS_DIR"/*.md 2>/dev/null | sed 's/^/- /' || echo "- (no files)")
+
+          cat > /tmp/claude-feedback-prompt.txt << PROMPT_EOF
+          You are a QA tester updating exploratory testing findings based on human feedback.
+
+          Read the human feedback from: /tmp/human-feedback.txt
+          Read the discussion context from: /tmp/discussion-context.txt
+
+          The current finding files are in ${FINDINGS_DIR}/:
+          ${FILE_LISTING}
+
+          Read each finding file listed above, then update them based on the feedback.
+          You may:
+          - Modify existing findings (update severity, steps to reproduce, details)
+          - Delete findings the human considers invalid (remove the file)
+          - Add new findings the human identified (follow the same template and numbering)
+
+          Finding template for new files:
+
+          # [Finding Title]
+
+          ## Summary
+
+          [Brief description]
+
+          ## Steps to Reproduce
+
+          1. [Step]
+
+          ## Expected Behavior
+
+          [What should happen]
+
+          ## Actual Behavior
+
+          [What actually happens]
+
+          ## Details
+
+          - **Severity:** [Critical|High|Medium|Low]
+          - **Type:** [bug|security|performance|usability]
+          - **Endpoint/Page:** [URL or endpoint]
+          - **Status Code:** [HTTP status if applicable]
+
+          ## Evidence
+
+          [Response snippet or error message]
+
+          IMPORTANT: Write updated files directly using the Write tool.
+          After making changes, output a brief summary of changes (2-5 bullet points).
+          PROMPT_EOF
+
+          claude -p "$(cat /tmp/claude-feedback-prompt.txt)" --dangerously-skip-permissions \
+            > /tmp/claude-feedback-output.txt 2>&1
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Commit and push updates
+        run: |
+          git add "docs/tests/${ISSUE_NUMBER}/"
+          if git diff --cached --quiet; then
+            echo "No changes to commit"
+          else
+            git commit -m "test: update blackbox findings per feedback on #$ISSUE_NUMBER"
+            git push
+            echo "✅ Finding updates committed and pushed"
+          fi
+
+      - name: Post reply comment
+        run: |
+          BRANCH_NAME="${{ steps.issue.outputs.branch }}"
+          FINDINGS_DIR="docs/tests/${ISSUE_NUMBER}"
+          CLAUDE_SUMMARY=$(tail -20 /tmp/claude-feedback-output.txt)
+
+          {
+            echo "## 🔄 Findings Updated"
+            echo ""
+            echo "I've updated the finding files based on your feedback:"
+            echo ""
+            echo "$CLAUDE_SUMMARY"
+            echo ""
+            echo "| File | Finding | Severity |"
+            echo "|------|---------|----------|"
+          } > /tmp/reply-comment.md
+
+          for finding_file in "$FINDINGS_DIR"/*.md; do
+            [ -f "$finding_file" ] || continue
+            FILENAME=$(basename "$finding_file")
+            TITLE=$(sed -n 's/^# //p' "$finding_file" | head -1)
+            SEVERITY=$(grep -oP '^\- \*\*Severity:\*\* \K.*' "$finding_file" | head -1)
+            LINK="$REPO_URL/blob/$BRANCH_NAME/$finding_file"
+            echo "| [$FILENAME]($LINK) | $TITLE | $SEVERITY |" >> /tmp/reply-comment.md
+          done
+
+          {
+            echo ""
+            echo "---"
+            echo "Review the updated files on the branch, then either:"
+            echo "- Post more feedback comments"
+            echo "- Add \`ai:blackbox-findings-approved\` to create GitHub issues"
+          } >> /tmp/reply-comment.md
+
+          gh issue comment "$ISSUE_NUMBER" --repo "$GH_REPO" --body-file /tmp/reply-comment.md
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Notify Slack - Findings Updated
+        uses: slackapi/slack-github-action@v1.27.0
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          ISSUE_URL: ${{ steps.issue.outputs.url }}
+        with:
+          channel-id: ${{ secrets.SLACK_CHANNEL_ID }}
+          payload: |
+            {
+              "thread_ts": "${{ steps.slack-thread.outputs.ts }}",
+              "text": "[Blackbox Explore] Findings Updated",
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "[Blackbox Explore] :pencil: Findings Updated — responding to feedback"
+                  }
+                },
+                {
+                  "type": "context",
+                  "elements": [
+                    {
+                      "type": "mrkdwn",
+                      "text": "<${{ env.ISSUE_URL }}|View Issue>"
+                    }
+                  ]
+                }
+              ]
+            }
+
+      - name: Handle failure
+        if: failure()
+        run: |
+          gh issue edit "$ISSUE_NUMBER" --repo "$GH_REPO" \
+            --add-label "ai:needs-human-review" || true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Notify Slack - Failure
+        if: failure()
+        uses: slackapi/slack-github-action@v1.27.0
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          WORKFLOW_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        with:
+          channel-id: ${{ secrets.SLACK_CHANNEL_ID }}
+          payload: |
+            {
+              "thread_ts": "${{ steps.slack-thread.outputs.ts }}",
+              "text": "[Blackbox Explore] Feedback Processing Failed",
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "[Blackbox Explore] :x: Feedback Processing Failed"
+                  }
+                },
+                {
+                  "type": "actions",
+                  "elements": [
+                    {
+                      "type": "button",
+                      "text": {
+                        "type": "plain_text",
+                        "text": "View Workflow"
+                      },
+                      "url": "${{ env.WORKFLOW_URL }}",
+                      "style": "danger"
+                    }
+                  ]
+                }
+              ]
+            }

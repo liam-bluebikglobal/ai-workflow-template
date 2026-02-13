@@ -1,0 +1,17 @@
+# ai-autotest-generate.yml
+# Pipeline: ai-automation-testing (Phase 1 of 3)
+# Trigger: ai:test-coverage label on issue
+#
+# Flow:
+#   1. Validate issue via OPA policy
+#   2. Claude analyzes codebase coverage gaps
+#   3. Generates test files on a new branch (test/<issue>-<slug>)
+#   4. Pushes branch with generated tests
+#   5. Sets label: autotest:analyzing → autotest:review
+#   6. Notifies Slack
+#
+# Inputs:
+#   - issue_number: GitHub issue number
+#   - issue_url: GitHub issue URL
+#
+# TODO: Implement workflow

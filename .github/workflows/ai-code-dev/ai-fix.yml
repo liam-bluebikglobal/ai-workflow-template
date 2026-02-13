@@ -1,0 +1,389 @@
+# .github/workflows/ai-fix.yml
+# Security: Review body/comments fetched via gh API to temp files (never
+# interpolated). Only numeric IDs (PR number, review ID) used.
+name: AI Fix Cycle
+
+on:
+  workflow_call:
+    inputs:
+      pr_number:
+        required: true
+        type: number
+      review_id:
+        required: true
+        type: number
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+jobs:
+  fix:
+    name: AI Fix Cycle
+    runs-on: self-hosted
+    timeout-minutes: 30
+
+    env:
+      PR_NUMBER: ${{ inputs.pr_number }}
+      REVIEW_ID: ${{ inputs.review_id }}
+      GH_REPO: ${{ github.repository }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Configure git for commits
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+      - name: Checkout PR branch
+        run: |
+          gh pr checkout "$PR_NUMBER"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Get PR URL
+        run: |
+          PR_URL=$(gh pr view "$PR_NUMBER" --json url -q '.url')
+          echo "PR_URL=$PR_URL" >> $GITHUB_ENV
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Add ai:fixing label to PR
+        run: |
+          gh pr edit "$PR_NUMBER" --add-label "ai:fixing"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Get linked issue number and metadata
+        id: issue
+        run: |
+          source .github/workflows/scripts/lib/pipeline-lib.sh
+          PR_BODY=$(gh pr view "$PR_NUMBER" --repo "$GH_REPO" --json body -q '.body')
+          ISSUE_NUMBER=$(extract_linked_issue "$PR_BODY")
+          echo "number=$ISSUE_NUMBER" >> "$GITHUB_OUTPUT"
+
+          if [ "$ISSUE_NUMBER" != "0" ]; then
+            ISSUE_BODY=$(gh issue view "$ISSUE_NUMBER" --repo "$GH_REPO" --json body -q '.body' 2>/dev/null || echo "")
+            SLACK_TS=$(extract_slack_thread_ts "$ISSUE_BODY")
+            ISSUE_URL=$(gh issue view "$ISSUE_NUMBER" --repo "$GH_REPO" --json url -q '.url' 2>/dev/null || echo "")
+          else
+            SLACK_TS=""
+            ISSUE_URL=""
+          fi
+
+          echo "slack_ts=$SLACK_TS" >> "$GITHUB_OUTPUT"
+          echo "url=$ISSUE_URL" >> "$GITHUB_OUTPUT"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Get review feedback
+        run: |
+          gh api "repos/$GH_REPO/pulls/$PR_NUMBER/reviews/$REVIEW_ID" \
+            --jq '.body' > /tmp/review-feedback.txt
+
+          gh api "repos/$GH_REPO/pulls/$PR_NUMBER/reviews/$REVIEW_ID/comments" \
+            --jq '.[] | "\(.path):\(.line // .original_line // "?") - \(.body)"' \
+            > /tmp/inline-comments.txt 2>/dev/null || true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Count fix attempts and check retry limit
+        id: retry
+        run: |
+          source .github/workflows/scripts/lib/pipeline-lib.sh
+          FIX_COUNT=$(git log --oneline --grep="fix: address" | wc -l | tr -d ' ')
+          echo "count=$FIX_COUNT" >> "$GITHUB_OUTPUT"
+
+          LABELS=$(gh pr view "$PR_NUMBER" --repo "$GH_REPO" --json labels -q '.labels[].name')
+          RETRY_LIMIT=$(parse_retry_limit "$LABELS")
+          echo "limit=$RETRY_LIMIT" >> "$GITHUB_OUTPUT"
+
+          echo "exceeded=$(is_retry_exceeded "$FIX_COUNT" "$RETRY_LIMIT")" >> "$GITHUB_OUTPUT"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Escalate if retry limit exceeded
+        if: steps.retry.outputs.exceeded == 'true'
+        run: |
+          gh pr edit "$PR_NUMBER" --add-label "ai:needs-human-review"
+          gh pr edit "$PR_NUMBER" --remove-label "ai:fixing" || true
+
+          {
+            echo "## 🚨 Fix Retry Limit Reached"
+            echo ""
+            echo "The AI fix cycle has reached the maximum retry limit"
+            echo "(${{ steps.retry.outputs.count }}/${{ steps.retry.outputs.limit }})."
+            echo ""
+            echo "**Manual intervention required.**"
+          } > /tmp/escalation-comment.md
+
+          gh pr comment "$PR_NUMBER" --body-file /tmp/escalation-comment.md
+          exit 0
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Notify Slack - Escalation
+        if: steps.retry.outputs.exceeded == 'true'
+        uses: slackapi/slack-github-action@v1.27.0
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          FIX_COUNT: ${{ steps.retry.outputs.count }}
+          RETRY_LIMIT: ${{ steps.retry.outputs.limit }}
+        with:
+          channel-id: ${{ secrets.SLACK_CHANNEL_ID }}
+          payload: |
+            {
+              "thread_ts": "${{ steps.issue.outputs.slack_ts }}",
+              "text": "[Fix] ESCALATION: Human Review Required",
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "[Fix] :rotating_light: ESCALATION: Human Review Required"
+                  }
+                },
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "*PR:* <${{ env.PR_URL }}|#${{ env.PR_NUMBER }}>\nFix attempts exhausted (${{ env.FIX_COUNT }}/${{ env.RETRY_LIMIT }})"
+                  }
+                }
+              ]
+            }
+
+      - name: Notify Slack - Fix Cycle Started
+        if: steps.retry.outputs.exceeded != 'true'
+        uses: slackapi/slack-github-action@v1.27.0
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          FIX_COUNT: ${{ steps.retry.outputs.count }}
+          RETRY_LIMIT: ${{ steps.retry.outputs.limit }}
+        with:
+          channel-id: ${{ secrets.SLACK_CHANNEL_ID }}
+          payload: |
+            {
+              "thread_ts": "${{ steps.issue.outputs.slack_ts }}",
+              "text": "[Fix] Changes Requested on PR #${{ env.PR_NUMBER }}",
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "[Fix] :warning: Changes Requested"
+                  }
+                },
+                {
+                  "type": "section",
+                  "fields": [
+                    {
+                      "type": "mrkdwn",
+                      "text": "*PR:*\n<${{ env.PR_URL }}|#${{ env.PR_NUMBER }}>"
+                    },
+                    {
+                      "type": "mrkdwn",
+                      "text": "*Attempt:*\n${{ env.FIX_COUNT }}/${{ env.RETRY_LIMIT }}"
+                    }
+                  ]
+                }
+              ]
+            }
+
+      - name: Read design doc for context
+        if: steps.retry.outputs.exceeded != 'true'
+        run: |
+          DESIGN_FILE=$(find docs/plans -name "*_${ISSUE_NUMBER}_*_design.md" -type f 2>/dev/null | head -1)
+          if [ -n "$DESIGN_FILE" ]; then
+            cat "$DESIGN_FILE" > /tmp/design-doc.txt
+          else
+            echo "(no design document available)" > /tmp/design-doc.txt
+          fi
+
+      - name: Run Claude fix
+        if: steps.retry.outputs.exceeded != 'true'
+        run: |
+          ISSUE_NUMBER="${{ steps.issue.outputs.number }}"
+
+          cat > /tmp/claude-fix-prompt.txt << PROMPT_EOF
+          Use the /superpowers:systematic-debugging skill to fix issues from PR review.
+
+          Read the review feedback from: /tmp/review-feedback.txt
+          Read the inline comments from: /tmp/inline-comments.txt
+          Read the design document from: /tmp/design-doc.txt
+
+          Approach:
+          1. Analyze each review comment systematically
+          2. Fix with minimal, targeted changes
+          3. Verify the fix addresses the feedback
+          4. Run npm run build and npm run test after fixes
+          5. Commit with: git add -A && git commit -m "fix: address review feedback - refs #$ISSUE_NUMBER"
+
+          CONSTRAINTS:
+          - Only modify files with extensions: .ts, .tsx, .css, .html
+          - Allowed directories: components/, services/, data/, scripts/
+          - Must NOT modify: .github/, policies/, node_modules/, .env*, package-lock.json
+          PROMPT_EOF
+
+          claude -p "$(cat /tmp/claude-fix-prompt.txt)" --dangerously-skip-permissions --max-turns 50 \
+            > /tmp/claude-fix-output.txt 2>&1
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Verify and push fixes
+        if: steps.retry.outputs.exceeded != 'true'
+        id: push
+        run: |
+          COMMIT_SHA=$(git rev-parse HEAD)
+          echo "sha=$COMMIT_SHA" >> "$GITHUB_OUTPUT"
+
+          UPSTREAM=$(git rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null || echo "")
+          if [ -z "$UPSTREAM" ]; then
+            UNPUSHED=0
+          else
+            UNPUSHED=$(git log --oneline "$UPSTREAM..HEAD" 2>/dev/null | wc -l | tr -d ' ')
+          fi
+          if [ "$UNPUSHED" -eq 0 ]; then
+            echo "⚠️ No new commits to push"
+          else
+            git push
+            echo "✅ Pushed $UNPUSHED fix commit(s)"
+          fi
+
+      - name: Get fix stats
+        if: steps.retry.outputs.exceeded != 'true'
+        id: stats
+        run: |
+          FILES_CHANGED=$(git diff --name-only HEAD~1 2>/dev/null | wc -l | tr -d ' ')
+          echo "files_changed=$FILES_CHANGED" >> "$GITHUB_OUTPUT"
+
+      - name: Remove ai:fixing label
+        if: steps.retry.outputs.exceeded != 'true'
+        run: |
+          gh pr edit "$PR_NUMBER" --remove-label "ai:fixing" || true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Post fix summary comment
+        if: steps.retry.outputs.exceeded != 'true'
+        run: |
+          FIX_COUNT="${{ steps.retry.outputs.count }}"
+          RETRY_LIMIT="${{ steps.retry.outputs.limit }}"
+          NEW_COUNT=$((FIX_COUNT + 1))
+
+          {
+            echo "## 🔧 Fixes Applied (attempt $NEW_COUNT/$RETRY_LIMIT)"
+            echo ""
+            echo "Addressed review feedback. Please re-review."
+            echo ""
+            echo "**Files changed:** ${{ steps.stats.outputs.files_changed }}"
+            echo "**Commit:** \`${{ steps.push.outputs.sha }}\`"
+          } > /tmp/fix-comment.md
+
+          gh pr comment "$PR_NUMBER" --body-file /tmp/fix-comment.md
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Notify Slack - Fixes Pushed
+        if: steps.retry.outputs.exceeded != 'true'
+        uses: slackapi/slack-github-action@v1.27.0
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          FIX_COUNT: ${{ steps.retry.outputs.count }}
+          RETRY_LIMIT: ${{ steps.retry.outputs.limit }}
+          COMMIT_SHA: ${{ steps.push.outputs.sha }}
+          FILES: ${{ steps.stats.outputs.files_changed }}
+        with:
+          channel-id: ${{ secrets.SLACK_CHANNEL_ID }}
+          payload: |
+            {
+              "thread_ts": "${{ steps.issue.outputs.slack_ts }}",
+              "text": "[Fix] Fixes Pushed for PR #${{ env.PR_NUMBER }}",
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "[Fix] :wrench: Fixes Pushed"
+                  }
+                },
+                {
+                  "type": "section",
+                  "fields": [
+                    {
+                      "type": "mrkdwn",
+                      "text": "*PR:*\n<${{ env.PR_URL }}|#${{ env.PR_NUMBER }}>"
+                    },
+                    {
+                      "type": "mrkdwn",
+                      "text": "*Attempt:*\n${{ env.FIX_COUNT }}/${{ env.RETRY_LIMIT }}"
+                    },
+                    {
+                      "type": "mrkdwn",
+                      "text": "*Commit:*\n`${{ env.COMMIT_SHA }}`"
+                    },
+                    {
+                      "type": "mrkdwn",
+                      "text": "*Files Fixed:*\n${{ env.FILES }}"
+                    }
+                  ]
+                }
+              ]
+            }
+
+      - name: Handle failure
+        if: failure() || cancelled()
+        run: |
+          gh pr edit "$PR_NUMBER" --remove-label "ai:fixing" || true
+          gh pr edit "$PR_NUMBER" --add-label "ai:needs-human-review" || true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Notify Slack - Failure
+        if: failure() || cancelled()
+        uses: slackapi/slack-github-action@v1.27.0
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          WORKFLOW_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        with:
+          channel-id: ${{ secrets.SLACK_CHANNEL_ID }}
+          payload: |
+            {
+              "thread_ts": "${{ steps.issue.outputs.slack_ts }}",
+              "text": "[Fix] Fix Cycle Failed",
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "[Fix] :x: Fix Cycle Failed"
+                  }
+                },
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "*PR:* <${{ env.PR_URL }}|#${{ env.PR_NUMBER }}>"
+                  }
+                },
+                {
+                  "type": "actions",
+                  "elements": [
+                    {
+                      "type": "button",
+                      "text": {
+                        "type": "plain_text",
+                        "text": "View Workflow"
+                      },
+                      "url": "${{ env.WORKFLOW_URL }}",
+                      "style": "danger"
+                    }
+                  ]
+                }
+              ]
+            }

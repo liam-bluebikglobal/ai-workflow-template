@@ -1,0 +1,234 @@
+# .github/workflows/ai-backlog-building/ai-backlog-survey-enhance.yml
+# Security: All user-controlled content (issue body) is fetched via gh CLI
+# and saved to temp files. No ${{ github.event.* }} in run: blocks.
+name: AI Backlog Survey Enhance
+
+on:
+  workflow_call:
+    inputs:
+      issue_number:
+        required: true
+        type: number
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  enhance:
+    name: Enhance Backlog Survey
+    runs-on: self-hosted
+
+    env:
+      ISSUE_NUMBER: ${{ inputs.issue_number }}
+      GH_REPO: ${{ github.repository }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check for ai:cancel label
+        run: |
+          LABELS=$(gh issue view "$ISSUE_NUMBER" --repo "$GH_REPO" --json labels -q '.labels[].name')
+          if echo "$LABELS" | grep -q "ai:cancel"; then
+            echo "⛔ Pipeline cancelled by human"
+            gh issue comment "$ISSUE_NUMBER" --repo "$GH_REPO" \
+              --body "⛔ Backlog pipeline cancelled — \`ai:cancel\` label detected."
+            exit 0
+          fi
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Get issue details
+        id: issue
+        run: |
+          ISSUE_JSON=$(gh issue view "$ISSUE_NUMBER" --repo "$GH_REPO" --json title,body,url)
+          ISSUE_URL=$(echo "$ISSUE_JSON" | jq -r '.url')
+          echo "url=$ISSUE_URL" >> "$GITHUB_OUTPUT"
+
+          # Save the human-edited body to file
+          echo "$ISSUE_JSON" | jq -r '.body' > /tmp/issue-body-edited.txt
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Slack thread_ts from body
+        id: slack-thread
+        run: |
+          source .github/workflows/scripts/lib/pipeline-lib.sh
+          SLACK_THREAD_TS=$(extract_slack_thread_ts "$(cat /tmp/issue-body-edited.txt)")
+          echo "ts=$SLACK_THREAD_TS" >> "$GITHUB_OUTPUT"
+
+          if [ -z "$SLACK_THREAD_TS" ]; then
+            echo "⚠️ No Slack thread_ts found in issue body"
+          fi
+
+      - name: Remove ai:backlog-survey-enhance label to prevent re-trigger
+        run: |
+          gh issue edit "$ISSUE_NUMBER" --repo "$GH_REPO" \
+            --remove-label "ai:backlog-survey-enhance" || true
+          gh issue edit "$ISSUE_NUMBER" --repo "$GH_REPO" \
+            --remove-label "ai:backlog-survey-review" || true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Notify Slack - Enhancement Started
+        uses: slackapi/slack-github-action@v1.27.0
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          ISSUE_URL: ${{ steps.issue.outputs.url }}
+        with:
+          channel-id: ${{ secrets.SLACK_CHANNEL_ID }}
+          payload: |
+            {
+              "thread_ts": "${{ steps.slack-thread.outputs.ts }}",
+              "text": "[Backlog Survey] Enhancement Cycle Started",
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "[Backlog Survey] :arrows_counterclockwise: Survey Enhancement Cycle Started"
+                  }
+                },
+                {
+                  "type": "context",
+                  "elements": [
+                    {
+                      "type": "mrkdwn",
+                      "text": "Processing human edits to backlog survey • <${{ env.ISSUE_URL }}|View Issue>"
+                    }
+                  ]
+                }
+              ]
+            }
+
+      - name: Prepare Claude prompt
+        run: |
+          cat > /tmp/claude-prompt.txt << 'PROMPT_EOF'
+          You are a product manager refining a backlog survey based on human edits.
+
+          Read the human-edited issue body from: /tmp/issue-body-edited.txt
+
+          The human has edited the survey. Look for:
+          1. Answers they provided (text after "**A:**" markers)
+          2. Questions they deleted (they don't apply)
+          3. Notes they added (additional context)
+          4. Questions that remain unanswered
+
+          Tasks:
+          - Acknowledge their answers
+          - Ask follow-up questions where answers are ambiguous
+          - Remove deleted questions
+          - Refine remaining unanswered questions
+          - Add new questions revealed by their answers
+
+          Output the complete updated issue body (preserving the pipeline status table,
+          HTML comments, and original request blockquote). Mark answered vs still-needed
+          questions clearly. Keep the same markdown structure.
+
+          Output ONLY the raw markdown for the issue body. No code fences, no explanation.
+          PROMPT_EOF
+
+      - name: Run Claude enhancement
+        run: |
+          claude -p "$(cat /tmp/claude-prompt.txt)" --dangerously-skip-permissions \
+            > /tmp/enhanced-body.txt 2>&1
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Update issue body
+        run: |
+          LINES=$(wc -l < /tmp/enhanced-body.txt)
+          if [ "$LINES" -lt 5 ]; then
+            echo "⚠️ Claude output seems too short ($LINES lines), keeping original"
+            exit 1
+          fi
+
+          gh issue edit "$ISSUE_NUMBER" --repo "$GH_REPO" \
+            --body-file /tmp/enhanced-body.txt
+          echo "✅ Issue body updated with enhanced backlog survey"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Add ai:backlog-survey-review label
+        run: |
+          gh issue edit "$ISSUE_NUMBER" --repo "$GH_REPO" \
+            --add-label "ai:backlog-survey-review"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Notify Slack - Enhanced Survey Ready
+        uses: slackapi/slack-github-action@v1.27.0
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          ISSUE_URL: ${{ steps.issue.outputs.url }}
+        with:
+          channel-id: ${{ secrets.SLACK_CHANNEL_ID }}
+          payload: |
+            {
+              "thread_ts": "${{ steps.slack-thread.outputs.ts }}",
+              "text": "[Backlog Survey] Enhanced Survey Ready",
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "[Backlog Survey] :clipboard: Enhanced Survey Ready — awaiting human input"
+                  }
+                },
+                {
+                  "type": "context",
+                  "elements": [
+                    {
+                      "type": "mrkdwn",
+                      "text": "Review the updated survey, then add `ai:backlog-survey-enhance` or `ai:backlog-survey-approved` label • <${{ env.ISSUE_URL }}|View Issue>"
+                    }
+                  ]
+                }
+              ]
+            }
+
+      - name: Handle failure
+        if: failure()
+        run: |
+          gh issue edit "$ISSUE_NUMBER" --repo "$GH_REPO" \
+            --add-label "ai:needs-human-review" || true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Notify Slack - Failure
+        if: failure()
+        uses: slackapi/slack-github-action@v1.27.0
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          WORKFLOW_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        with:
+          channel-id: ${{ secrets.SLACK_CHANNEL_ID }}
+          payload: |
+            {
+              "thread_ts": "${{ steps.slack-thread.outputs.ts }}",
+              "text": "[Backlog Survey] Enhancement Failed",
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "[Backlog Survey] :x: Enhancement Failed"
+                  }
+                },
+                {
+                  "type": "actions",
+                  "elements": [
+                    {
+                      "type": "button",
+                      "text": {
+                        "type": "plain_text",
+                        "text": "View Workflow"
+                      },
+                      "url": "${{ env.WORKFLOW_URL }}",
+                      "style": "danger"
+                    }
+                  ]
+                }
+              ]
+            }

@@ -1,0 +1,17 @@
+# ai-analysis-scan.yml
+# Pipeline: ai-code-analysis (Phase 1 of 2)
+# Trigger: ai:analyze label on issue
+#
+# Flow:
+#   1. Validate issue via OPA policy
+#   2. Claude performs comprehensive code analysis
+#      (architecture, quality, security, performance, testing, tech debt)
+#   3. Writes structured report to issue body
+#   4. Sets label: analysis:scanning → analysis:reviewing
+#   5. Notifies Slack
+#
+# Inputs:
+#   - issue_number: GitHub issue number
+#   - issue_url: GitHub issue URL
+#
+# TODO: Implement workflow

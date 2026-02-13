@@ -1,0 +1,17 @@
+# ai-analysis-deepdive.yml
+# Pipeline: ai-code-analysis (Phase 2 of 2 — repeatable)
+# Trigger: issue_comment on issue with analysis:reviewing label
+#
+# Flow:
+#   1. Reads human comment requesting deeper analysis of specific area
+#   2. Claude performs targeted deep-dive analysis
+#   3. Posts findings as reply comment on the issue
+#   4. Keeps analysis:reviewing label (allows multiple deep-dives)
+#   5. Notifies Slack
+#
+# Inputs:
+#   - issue_number: GitHub issue number
+#   - issue_url: GitHub issue URL
+#   - comment_id: The triggering comment ID
+#
+# TODO: Implement workflow

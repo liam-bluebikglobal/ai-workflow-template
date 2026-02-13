@@ -1,0 +1,332 @@
+# .github/workflows/ai-blackbox-testing/ai-blackbox-survey.yml
+# Security note: All user-controlled content (issue body/title) is fetched via
+# gh CLI and saved to temp files. No github.event.issue.* in run: blocks.
+name: AI Blackbox Survey
+
+on:
+  workflow_call:
+    inputs:
+      issue_number:
+        required: true
+        type: number
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  survey:
+    name: Generate Blackbox Survey
+    runs-on: self-hosted
+
+    env:
+      ISSUE_NUMBER: ${{ inputs.issue_number }}
+      GH_REPO: ${{ github.repository }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check for ai:cancel label
+        run: |
+          LABELS=$(gh issue view "$ISSUE_NUMBER" --repo "$GH_REPO" --json labels -q '.labels[].name')
+          if echo "$LABELS" | grep -q "ai:cancel"; then
+            echo "⛔ Pipeline cancelled by human"
+            gh issue comment "$ISSUE_NUMBER" --repo "$GH_REPO" \
+              --body "⛔ Blackbox testing pipeline cancelled — \`ai:cancel\` label detected."
+            exit 0
+          fi
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Get issue details
+        id: issue
+        run: |
+          ISSUE_JSON=$(gh issue view "$ISSUE_NUMBER" --repo "$GH_REPO" --json title,body,url)
+          ISSUE_TITLE=$(echo "$ISSUE_JSON" | jq -r '.title')
+          ISSUE_URL=$(echo "$ISSUE_JSON" | jq -r '.url')
+
+          {
+            echo "title<<EOF"
+            echo "$ISSUE_TITLE"
+            echo "EOF"
+            echo "url=$ISSUE_URL"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "$ISSUE_JSON" | jq -r '.body' > /tmp/issue-body.txt
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Prepare OPA input
+        run: |
+          source .github/workflows/scripts/lib/pipeline-lib.sh
+          ISSUE_BODY=$(cat /tmp/issue-body.txt)
+          LABELS=$(gh issue view "$ISSUE_NUMBER" --repo "$GH_REPO" --json labels -q '[.labels[].name]')
+          build_survey_opa_input "$ISSUE_TITLE" "$ISSUE_BODY" "$LABELS" > /tmp/blackbox-survey-input.json
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ISSUE_TITLE: ${{ steps.issue.outputs.title }}
+
+      - name: OPA Policy Check - Blackbox Entry Gate
+        run: |
+          if ! conftest test /tmp/blackbox-survey-input.json \
+            --policy policies/ai-blackbox-testing/ai-blackbox-entry.rego \
+            --namespace blackbox \
+            --output json; then
+            echo "❌ OPA policy check failed — issue not suitable for blackbox testing"
+            exit 1
+          fi
+          echo "✅ OPA blackbox entry gate passed"
+
+      - name: Notify Slack - Blackbox Survey Started
+        id: slack-start
+        uses: slackapi/slack-github-action@v1.27.0
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          ISSUE_URL: ${{ steps.issue.outputs.url }}
+          ACTOR: ${{ github.actor }}
+          WORKFLOW_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        with:
+          channel-id: ${{ secrets.SLACK_CHANNEL_ID }}
+          payload: |
+            {
+              "text": "Issue #${{ env.ISSUE_NUMBER }}: Blackbox Survey Started",
+              "blocks": [
+                {
+                  "type": "header",
+                  "text": {
+                    "type": "plain_text",
+                    "text": "Blackbox #${{ env.ISSUE_NUMBER }}"
+                  }
+                },
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "[Blackbox Survey] :mag: Survey Generation Started"
+                  }
+                },
+                {
+                  "type": "section",
+                  "fields": [
+                    {
+                      "type": "mrkdwn",
+                      "text": "*Issue:*\n<${{ env.ISSUE_URL }}|#${{ env.ISSUE_NUMBER }}>"
+                    },
+                    {
+                      "type": "mrkdwn",
+                      "text": "*Pipeline:*\nBlackbox Testing"
+                    }
+                  ]
+                },
+                {
+                  "type": "context",
+                  "elements": [
+                    {
+                      "type": "mrkdwn",
+                      "text": "Triggered by *${{ env.ACTOR }}* • <${{ env.WORKFLOW_URL }}|View Workflow>"
+                    }
+                  ]
+                }
+              ]
+            }
+
+      - name: Prepare Claude prompt
+        run: |
+          cp .claude/CLAUDE.md /tmp/claude-md.txt 2>/dev/null || echo "(no CLAUDE.md)" > /tmp/claude-md.txt
+
+          cat > /tmp/claude-prompt.txt << 'PROMPT_EOF'
+          You are a QA lead preparing for an exploratory blackbox testing session.
+          You will NOT look at the application's source code — you are scoping the test
+          from the tester's perspective only.
+
+          Read the original issue from: /tmp/issue-body.txt
+          Read the project context from: /tmp/claude-md.txt
+          PROMPT_EOF
+
+          {
+            echo "Issue title: $ISSUE_TITLE"
+            echo ""
+          } >> /tmp/claude-prompt.txt
+
+          cat >> /tmp/claude-prompt.txt << 'PROMPT_EOF'
+          Generate a survey with 4-8 targeted questions organized into sections:
+          - Environment (how to start the dev environment, base URL, any setup commands needed)
+          - Test Data (what seed accounts are available, sample data, credentials for testing)
+          - Scope (which features or areas to focus the exploratory testing on)
+          - Constraints (areas to skip, known limitations, any rate limiting or fragile endpoints)
+
+          Output ONLY valid JSON (no markdown fences, no explanation):
+          {
+            "sections": [
+              {
+                "name": "Environment",
+                "questions": [
+                  {"id": "Q1", "question": "...", "default_answer": "..."}
+                ]
+              }
+            ],
+            "agent_notes": "initial observations about what might be worth testing"
+          }
+          PROMPT_EOF
+        env:
+          ISSUE_TITLE: ${{ steps.issue.outputs.title }}
+
+      - name: Run Claude survey generation
+        id: claude
+        run: |
+          claude -p "$(cat /tmp/claude-prompt.txt)" --dangerously-skip-permissions \
+            > /tmp/claude-output.txt 2>&1
+
+          if ! jq empty /tmp/claude-output.txt 2>/dev/null; then
+            sed -n '/^{/,/^}/p' /tmp/claude-output.txt > /tmp/claude-json.txt
+            if ! jq empty /tmp/claude-json.txt 2>/dev/null; then
+              echo "⚠️ Could not parse Claude output as JSON"
+              cat /tmp/claude-output.txt
+              cp /tmp/claude-output.txt /tmp/claude-json.txt
+            fi
+          else
+            cp /tmp/claude-output.txt /tmp/claude-json.txt
+          fi
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and update issue body
+        run: |
+          ORIGINAL_BODY=$(cat /tmp/issue-body.txt)
+          SLACK_TS="${{ steps.slack-start.outputs.ts }}"
+
+          SURVEY_MD=""
+          if jq empty /tmp/claude-json.txt 2>/dev/null; then
+            SURVEY_MD=$(jq -r '
+              .sections[] |
+              "### " + .name + "\n" +
+              (.questions[] |
+                "- **" + .id + ":** " + .question + "\n  **A:** " + .default_answer + "\n")
+            ' /tmp/claude-json.txt 2>/dev/null || echo "")
+
+            AGENT_NOTES=$(jq -r '.agent_notes // ""' /tmp/claude-json.txt 2>/dev/null || echo "")
+          fi
+
+          if [ -z "$SURVEY_MD" ]; then
+            RAW_OUTPUT=$(head -c 5000 /tmp/claude-json.txt)
+            SURVEY_MD=$(printf '*(Survey generation produced non-standard output — see below)*\n\n```\n%s\n```' "$RAW_OUTPUT")
+            AGENT_NOTES=""
+          fi
+
+          {
+            echo "<!-- slack_thread_ts:${SLACK_TS} -->"
+            echo "<!-- pipeline:blackbox-testing -->"
+            echo ""
+            echo "## Pipeline Status"
+            echo "| Phase | Status | Links |"
+            echo "|-------|--------|-------|"
+            echo "| 1. Survey | 🔄 In Review | -- |"
+            echo "| 2. Explore & Test | ⏳ Pending | -- |"
+            echo "| 3. Create Issues | ⏳ Pending | -- |"
+            echo ""
+            echo "---"
+            echo ""
+            echo "## Original Request"
+            echo "$ORIGINAL_BODY" | sed 's/^/> /'
+            echo ""
+            echo "---"
+            echo ""
+            echo "## Survey"
+            echo ""
+            echo "$SURVEY_MD"
+            if [ -n "$AGENT_NOTES" ]; then
+              echo ""
+              echo "---"
+              echo ""
+              echo "## Agent Notes"
+              echo "$AGENT_NOTES"
+            fi
+          } > /tmp/new-issue-body.md
+
+          gh issue edit "$ISSUE_NUMBER" --repo "$GH_REPO" --body-file /tmp/new-issue-body.md
+          echo "✅ Issue body updated with blackbox survey"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Add ai:blackbox-survey-review label
+        run: |
+          gh issue edit "$ISSUE_NUMBER" --repo "$GH_REPO" --add-label "ai:blackbox-survey-review"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Notify Slack - Survey Ready
+        uses: slackapi/slack-github-action@v1.27.0
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          ISSUE_URL: ${{ steps.issue.outputs.url }}
+        with:
+          channel-id: ${{ secrets.SLACK_CHANNEL_ID }}
+          payload: |
+            {
+              "thread_ts": "${{ steps.slack-start.outputs.ts }}",
+              "text": "[Blackbox Survey] Survey Ready for Review",
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "[Blackbox Survey] :clipboard: Survey Generated — awaiting human input"
+                  }
+                },
+                {
+                  "type": "context",
+                  "elements": [
+                    {
+                      "type": "mrkdwn",
+                      "text": "Edit the issue body to fill in answers, then add `ai:blackbox-survey-enhance` or `ai:blackbox-survey-approved` label • <${{ env.ISSUE_URL }}|View Issue>"
+                    }
+                  ]
+                }
+              ]
+            }
+
+      - name: Handle failure
+        if: failure()
+        run: |
+          gh issue edit "$ISSUE_NUMBER" --repo "$GH_REPO" \
+            --add-label "ai:needs-human-review" || true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Notify Slack - Failure
+        if: failure()
+        uses: slackapi/slack-github-action@v1.27.0
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          WORKFLOW_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        with:
+          channel-id: ${{ secrets.SLACK_CHANNEL_ID }}
+          payload: |
+            {
+              "thread_ts": "${{ steps.slack-start.outputs.ts }}",
+              "text": "[Blackbox Survey] Survey Generation Failed",
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "[Blackbox Survey] :x: Survey Generation Failed"
+                  }
+                },
+                {
+                  "type": "actions",
+                  "elements": [
+                    {
+                      "type": "button",
+                      "text": {
+                        "type": "plain_text",
+                        "text": "View Workflow"
+                      },
+                      "url": "${{ env.WORKFLOW_URL }}",
+                      "style": "danger"
+                    }
+                  ]
+                }
+              ]
+            }

@@ -1,0 +1,315 @@
+# .github/workflows/ai-dispatcher.yml
+# Central dispatcher for AI pipelines - routes events to reusable workflows
+# Supports: ai-code-dev, ai-backlog-building, ai-blackbox-testing (more pipelines coming)
+name: AI Pipeline
+
+on:
+  issues:
+    types: [labeled]
+  issue_comment:
+    types: [created]
+  pull_request_review:
+    types: [submitted]
+
+permissions:
+  contents: write
+  issues: write
+  pull-requests: write
+
+jobs:
+  route:
+    name: Route Event
+    runs-on: ubuntu-latest
+    outputs:
+      workflow: ${{ steps.determine.outputs.workflow }}
+      issue_number: ${{ steps.determine.outputs.issue_number }}
+      pr_number: ${{ steps.determine.outputs.pr_number }}
+      comment_id: ${{ steps.determine.outputs.comment_id }}
+      review_id: ${{ steps.determine.outputs.review_id }}
+    steps:
+      - name: Determine routing
+        id: determine
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          LABEL_NAME: ${{ github.event.label.name }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          COMMENT_USER: ${{ github.event.comment.user.login }}
+          COMMENT_ID: ${{ github.event.comment.id }}
+          ISSUE_LABELS: ${{ toJSON(github.event.issue.labels) }}
+          IS_PR: ${{ github.event.issue.pull_request != null }}
+          REVIEW_STATE: ${{ github.event.review.state }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_LABELS: ${{ toJSON(github.event.pull_request.labels) }}
+          REVIEW_ID: ${{ github.event.review.id }}
+        run: |
+          WORKFLOW="none"
+          SKIP_REASON=""
+
+          if [[ "$EVENT_NAME" == "issues" ]]; then
+            echo "issue_number=$ISSUE_NUMBER" >> $GITHUB_OUTPUT
+
+            case "$LABEL_NAME" in
+              # === ai-code-dev pipeline ===
+              "ai:automate")
+                WORKFLOW="survey"
+                ;;
+              "ai:survey-enhance")
+                WORKFLOW="survey-enhance"
+                ;;
+              "ai:survey-approved")
+                WORKFLOW="design"
+                ;;
+              "ai:design-approved")
+                WORKFLOW="implement"
+                ;;
+
+              # === ai-backlog-building pipeline ===
+              "ai:backlog")
+                WORKFLOW="backlog-survey"
+                ;;
+              "ai:backlog-survey-enhance")
+                WORKFLOW="backlog-survey-enhance"
+                ;;
+              "ai:backlog-survey-approved")
+                WORKFLOW="backlog-build"
+                ;;
+              "ai:backlog-stories-approved")
+                WORKFLOW="backlog-create"
+                ;;
+
+              # === ai-blackbox-testing pipeline ===
+              "ai:blackbox")
+                WORKFLOW="blackbox-survey"
+                ;;
+              "ai:blackbox-survey-enhance")
+                WORKFLOW="blackbox-survey-enhance"
+                ;;
+              "ai:blackbox-survey-approved")
+                WORKFLOW="blackbox-explore"
+                ;;
+              "ai:blackbox-findings-approved")
+                WORKFLOW="blackbox-create"
+                ;;
+              "ai:blackbox-rerun")
+                WORKFLOW="blackbox-rerun"
+                ;;
+
+              # === shared ===
+              "ai:cancel")
+                SKIP_REASON="Pipeline cancelled by ai:cancel label"
+                ;;
+              *)
+                SKIP_REASON="Label '$LABEL_NAME' is not an AI pipeline trigger"
+                ;;
+            esac
+
+          elif [[ "$EVENT_NAME" == "issue_comment" ]]; then
+            echo "issue_number=$ISSUE_NUMBER" >> $GITHUB_OUTPUT
+            echo "comment_id=$COMMENT_ID" >> $GITHUB_OUTPUT
+
+            if [[ "$IS_PR" == "true" ]]; then
+              SKIP_REASON="Comment is on a pull request, not an issue"
+            elif [[ "$COMMENT_USER" == "github-actions[bot]" ]]; then
+              SKIP_REASON="Ignoring bot comment"
+            elif echo "$ISSUE_LABELS" | grep -q "ai:design-review"; then
+              WORKFLOW="design-enhance"
+            elif echo "$ISSUE_LABELS" | grep -q "ai:backlog-stories-review"; then
+              WORKFLOW="backlog-enhance"
+            elif echo "$ISSUE_LABELS" | grep -q "ai:blackbox-findings-review"; then
+              WORKFLOW="blackbox-enhance"
+            else
+              SKIP_REASON="Issue does not have a reviewable AI label"
+            fi
+
+          elif [[ "$EVENT_NAME" == "pull_request_review" ]]; then
+            echo "pr_number=$PR_NUMBER" >> $GITHUB_OUTPUT
+            echo "review_id=$REVIEW_ID" >> $GITHUB_OUTPUT
+
+            if [[ "$REVIEW_STATE" != "changes_requested" ]]; then
+              SKIP_REASON="Review state is '$REVIEW_STATE', not 'changes_requested'"
+            elif echo "$PR_LABELS" | grep -q "ai:created"; then
+              WORKFLOW="fix"
+            else
+              SKIP_REASON="PR does not have ai:created label"
+            fi
+          fi
+
+          echo "workflow=$WORKFLOW" >> $GITHUB_OUTPUT
+
+          # Log routing decision
+          if [[ "$WORKFLOW" != "none" ]]; then
+            echo "✅ Routing to: $WORKFLOW"
+            echo "   Event: $EVENT_NAME"
+          else
+            echo "⏭️ Skipping: $SKIP_REASON"
+            echo "   Event: $EVENT_NAME"
+          fi
+
+  # ===========================================================================
+  # ai-code-dev pipeline
+  # ===========================================================================
+
+  survey:
+    name: Survey
+    needs: route
+    if: needs.route.outputs.workflow == 'survey'
+    uses: ./.github/workflows/ai-code-dev/ai-survey.yml
+    with:
+      issue_number: ${{ fromJSON(needs.route.outputs.issue_number) }}
+    secrets: inherit
+
+  survey-enhance:
+    name: Survey Enhance
+    needs: route
+    if: needs.route.outputs.workflow == 'survey-enhance'
+    uses: ./.github/workflows/ai-code-dev/ai-survey-enhance.yml
+    with:
+      issue_number: ${{ fromJSON(needs.route.outputs.issue_number) }}
+    secrets: inherit
+
+  design:
+    name: Design
+    needs: route
+    if: needs.route.outputs.workflow == 'design'
+    uses: ./.github/workflows/ai-code-dev/ai-design.yml
+    with:
+      issue_number: ${{ fromJSON(needs.route.outputs.issue_number) }}
+    secrets: inherit
+
+  design-enhance:
+    name: Design Enhance
+    needs: route
+    if: needs.route.outputs.workflow == 'design-enhance'
+    uses: ./.github/workflows/ai-code-dev/ai-design-enhance.yml
+    with:
+      issue_number: ${{ fromJSON(needs.route.outputs.issue_number) }}
+      comment_id: ${{ fromJSON(needs.route.outputs.comment_id) }}
+    secrets: inherit
+
+  implement:
+    name: Implement
+    needs: route
+    if: needs.route.outputs.workflow == 'implement'
+    uses: ./.github/workflows/ai-code-dev/ai-implement.yml
+    with:
+      issue_number: ${{ fromJSON(needs.route.outputs.issue_number) }}
+    secrets: inherit
+
+  fix:
+    name: Fix
+    needs: route
+    if: needs.route.outputs.workflow == 'fix'
+    uses: ./.github/workflows/ai-code-dev/ai-fix.yml
+    with:
+      pr_number: ${{ fromJSON(needs.route.outputs.pr_number) }}
+      review_id: ${{ fromJSON(needs.route.outputs.review_id) }}
+    secrets: inherit
+
+  # ===========================================================================
+  # ai-backlog-building pipeline
+  # ===========================================================================
+
+  backlog-survey:
+    name: Backlog Survey
+    needs: route
+    if: needs.route.outputs.workflow == 'backlog-survey'
+    uses: ./.github/workflows/ai-backlog-building/ai-backlog-survey.yml
+    with:
+      issue_number: ${{ fromJSON(needs.route.outputs.issue_number) }}
+    secrets: inherit
+
+  backlog-survey-enhance:
+    name: Backlog Survey Enhance
+    needs: route
+    if: needs.route.outputs.workflow == 'backlog-survey-enhance'
+    uses: ./.github/workflows/ai-backlog-building/ai-backlog-survey-enhance.yml
+    with:
+      issue_number: ${{ fromJSON(needs.route.outputs.issue_number) }}
+    secrets: inherit
+
+  backlog-build:
+    name: Backlog Build Stories
+    needs: route
+    if: needs.route.outputs.workflow == 'backlog-build'
+    uses: ./.github/workflows/ai-backlog-building/ai-backlog-build.yml
+    with:
+      issue_number: ${{ fromJSON(needs.route.outputs.issue_number) }}
+    secrets: inherit
+
+  backlog-enhance:
+    name: Backlog Stories Feedback
+    needs: route
+    if: needs.route.outputs.workflow == 'backlog-enhance'
+    uses: ./.github/workflows/ai-backlog-building/ai-backlog-enhance.yml
+    with:
+      issue_number: ${{ fromJSON(needs.route.outputs.issue_number) }}
+      comment_id: ${{ fromJSON(needs.route.outputs.comment_id) }}
+    secrets: inherit
+
+  backlog-create:
+    name: Backlog Create Issues
+    needs: route
+    if: needs.route.outputs.workflow == 'backlog-create'
+    uses: ./.github/workflows/ai-backlog-building/ai-backlog-create.yml
+    with:
+      issue_number: ${{ fromJSON(needs.route.outputs.issue_number) }}
+    secrets: inherit
+
+  # ===========================================================================
+  # ai-blackbox-testing pipeline
+  # ===========================================================================
+
+  blackbox-survey:
+    name: Blackbox Survey
+    needs: route
+    if: needs.route.outputs.workflow == 'blackbox-survey'
+    uses: ./.github/workflows/ai-blackbox-testing/ai-blackbox-survey.yml
+    with:
+      issue_number: ${{ fromJSON(needs.route.outputs.issue_number) }}
+    secrets: inherit
+
+  blackbox-survey-enhance:
+    name: Blackbox Survey Enhance
+    needs: route
+    if: needs.route.outputs.workflow == 'blackbox-survey-enhance'
+    uses: ./.github/workflows/ai-blackbox-testing/ai-blackbox-survey-enhance.yml
+    with:
+      issue_number: ${{ fromJSON(needs.route.outputs.issue_number) }}
+    secrets: inherit
+
+  blackbox-explore:
+    name: Blackbox Explore
+    needs: route
+    if: needs.route.outputs.workflow == 'blackbox-explore'
+    uses: ./.github/workflows/ai-blackbox-testing/ai-blackbox-explore.yml
+    with:
+      issue_number: ${{ fromJSON(needs.route.outputs.issue_number) }}
+    secrets: inherit
+
+  blackbox-enhance:
+    name: Blackbox Findings Feedback
+    needs: route
+    if: needs.route.outputs.workflow == 'blackbox-enhance'
+    uses: ./.github/workflows/ai-blackbox-testing/ai-blackbox-enhance.yml
+    with:
+      issue_number: ${{ fromJSON(needs.route.outputs.issue_number) }}
+      comment_id: ${{ fromJSON(needs.route.outputs.comment_id) }}
+    secrets: inherit
+
+  blackbox-create:
+    name: Blackbox Create Issues
+    needs: route
+    if: needs.route.outputs.workflow == 'blackbox-create'
+    uses: ./.github/workflows/ai-blackbox-testing/ai-blackbox-create.yml
+    with:
+      issue_number: ${{ fromJSON(needs.route.outputs.issue_number) }}
+    secrets: inherit
+
+  blackbox-rerun:
+    name: Blackbox Rerun
+    needs: route
+    if: needs.route.outputs.workflow == 'blackbox-rerun'
+    uses: ./.github/workflows/ai-blackbox-testing/ai-blackbox-rerun.yml
+    with:
+      issue_number: ${{ fromJSON(needs.route.outputs.issue_number) }}
+    secrets: inherit

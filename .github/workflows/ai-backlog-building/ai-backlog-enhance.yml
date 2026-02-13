@@ -1,0 +1,312 @@
+# .github/workflows/ai-backlog-building/ai-backlog-enhance.yml
+# Security: Comment body fetched via gh API to temp file (not interpolated).
+name: AI Backlog Stories Feedback
+
+on:
+  workflow_call:
+    inputs:
+      issue_number:
+        required: true
+        type: number
+      comment_id:
+        required: true
+        type: number
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  respond:
+    name: Process Stories Feedback
+    runs-on: self-hosted
+
+    env:
+      ISSUE_NUMBER: ${{ inputs.issue_number }}
+      GH_REPO: ${{ github.repository }}
+      COMMENT_ID: ${{ inputs.comment_id }}
+      REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Configure git for commits
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+      - name: Check for ai:cancel label
+        run: |
+          LABELS=$(gh issue view "$ISSUE_NUMBER" --repo "$GH_REPO" --json labels -q '.labels[].name')
+          if echo "$LABELS" | grep -q "ai:cancel"; then
+            echo "⛔ Pipeline cancelled"
+            exit 0
+          fi
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Get issue details and extract branch
+        id: issue
+        run: |
+          ISSUE_JSON=$(gh issue view "$ISSUE_NUMBER" --repo "$GH_REPO" --json body,url)
+          ISSUE_URL=$(echo "$ISSUE_JSON" | jq -r '.url')
+          echo "url=$ISSUE_URL" >> "$GITHUB_OUTPUT"
+
+          echo "$ISSUE_JSON" | jq -r '.body' > /tmp/issue-body.txt
+
+          source .github/workflows/scripts/lib/pipeline-lib.sh
+          BRANCH_NAME=$(extract_branch_name "$(cat /tmp/issue-body.txt)")
+          echo "branch=$BRANCH_NAME" >> "$GITHUB_OUTPUT"
+
+          if [ -z "$BRANCH_NAME" ]; then
+            echo "❌ No branch name found in issue body"
+            exit 1
+          fi
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Slack thread_ts
+        id: slack-thread
+        run: |
+          source .github/workflows/scripts/lib/pipeline-lib.sh
+          SLACK_THREAD_TS=$(extract_slack_thread_ts "$(cat /tmp/issue-body.txt)")
+          echo "ts=$SLACK_THREAD_TS" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout feature branch
+        run: |
+          BRANCH_NAME="${{ steps.issue.outputs.branch }}"
+          git fetch origin "$BRANCH_NAME"
+          git checkout "$BRANCH_NAME"
+
+      - name: Get comment body and discussion context
+        run: |
+          gh api "repos/$GH_REPO/issues/comments/$COMMENT_ID" \
+            --jq '.body' > /tmp/human-feedback.txt
+
+          gh issue view "$ISSUE_NUMBER" --repo "$GH_REPO" --json comments \
+            -q '.comments[-5:][].body' > /tmp/discussion-context.txt
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: List current story files
+        id: stories
+        run: |
+          STORY_DIR="docs/stories/${ISSUE_NUMBER}"
+          if [ -d "$STORY_DIR" ]; then
+            STORY_LIST=$(ls "$STORY_DIR"/*.md 2>/dev/null | sort)
+            echo "dir=$STORY_DIR" >> "$GITHUB_OUTPUT"
+            echo "count=$(echo "$STORY_LIST" | wc -l | tr -d ' ')" >> "$GITHUB_OUTPUT"
+          else
+            echo "dir=$STORY_DIR" >> "$GITHUB_OUTPUT"
+            echo "count=0" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Notify Slack - Processing Feedback
+        uses: slackapi/slack-github-action@v1.27.0
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          ISSUE_URL: ${{ steps.issue.outputs.url }}
+        with:
+          channel-id: ${{ secrets.SLACK_CHANNEL_ID }}
+          payload: |
+            {
+              "thread_ts": "${{ steps.slack-thread.outputs.ts }}",
+              "text": "[Backlog Build] Processing Feedback",
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "[Backlog Build] :arrows_counterclockwise: Processing stories feedback"
+                  }
+                },
+                {
+                  "type": "context",
+                  "elements": [
+                    {
+                      "type": "mrkdwn",
+                      "text": "Updating stories based on review comments • <${{ env.ISSUE_URL }}|View Issue>"
+                    }
+                  ]
+                }
+              ]
+            }
+
+      - name: Run Claude with feedback
+        run: |
+          STORY_DIR="${{ steps.stories.outputs.dir }}"
+
+          # Build file listing for prompt
+          FILE_LISTING=$(ls "$STORY_DIR"/*.md 2>/dev/null | sed 's/^/- /' || echo "- (no files)")
+
+          cat > /tmp/claude-feedback-prompt.txt << PROMPT_EOF
+          You are a senior product manager updating user stories based on human feedback.
+
+          Read the human feedback from: /tmp/human-feedback.txt
+          Read the discussion context from: /tmp/discussion-context.txt
+
+          The current story files are in ${STORY_DIR}/:
+          ${FILE_LISTING}
+
+          Read each story file listed above, then update them based on the feedback.
+          You may:
+          - Modify existing stories (update criteria, priority, effort, details)
+          - Delete stories the human rejected (remove the file)
+          - Add new stories the human requested (follow the same template and numbering)
+
+          Story template for new files:
+
+          # [Concise Story Title]
+
+          **As a** [role], **I want** [goal], **so that** [benefit]
+
+          ## Acceptance Criteria
+
+          - [ ] [Specific, testable criterion]
+
+          ## Details
+
+          - **Priority:** [P0|P1|P2|P3]
+          - **Effort:** [S|M|L|XL]
+          - **Type:** [bug|enhancement|chore|refactor]
+          - **Related Files:** [comma-separated file paths]
+
+          ## Notes
+
+          [Context]
+
+          IMPORTANT: Write updated files directly using the Write tool.
+          After making changes, output a brief summary of changes (2-5 bullet points).
+          PROMPT_EOF
+
+          claude -p "$(cat /tmp/claude-feedback-prompt.txt)" --dangerously-skip-permissions \
+            > /tmp/claude-feedback-output.txt 2>&1
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Commit and push updates
+        run: |
+          git add "docs/stories/${ISSUE_NUMBER}/"
+          if git diff --cached --quiet; then
+            echo "No changes to commit"
+          else
+            git commit -m "docs: update stories per feedback on backlog #$ISSUE_NUMBER"
+            git push
+            echo "✅ Story updates committed and pushed"
+          fi
+
+      - name: Post reply comment
+        run: |
+          BRANCH_NAME="${{ steps.issue.outputs.branch }}"
+          STORY_DIR="docs/stories/${ISSUE_NUMBER}"
+          CLAUDE_SUMMARY=$(tail -20 /tmp/claude-feedback-output.txt)
+
+          {
+            echo "## 🔄 Stories Updated"
+            echo ""
+            echo "I've updated the story files based on your feedback:"
+            echo ""
+            echo "$CLAUDE_SUMMARY"
+            echo ""
+            echo "| File | Story |"
+            echo "|------|-------|"
+          } > /tmp/reply-comment.md
+
+          for story_file in "$STORY_DIR"/*.md; do
+            [ -f "$story_file" ] || continue
+            FILENAME=$(basename "$story_file")
+            TITLE=$(sed -n 's/^# //p' "$story_file" | head -1)
+            LINK="$REPO_URL/blob/$BRANCH_NAME/$story_file"
+            echo "| [$FILENAME]($LINK) | $TITLE |" >> /tmp/reply-comment.md
+          done
+
+          {
+            echo ""
+            echo "---"
+            echo "Review the updated files on the branch, then either:"
+            echo "- Post more feedback comments"
+            echo "- Add \`ai:backlog-stories-approved\` to create GitHub issues"
+          } >> /tmp/reply-comment.md
+
+          gh issue comment "$ISSUE_NUMBER" --repo "$GH_REPO" --body-file /tmp/reply-comment.md
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Notify Slack - Stories Updated
+        uses: slackapi/slack-github-action@v1.27.0
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          ISSUE_URL: ${{ steps.issue.outputs.url }}
+        with:
+          channel-id: ${{ secrets.SLACK_CHANNEL_ID }}
+          payload: |
+            {
+              "thread_ts": "${{ steps.slack-thread.outputs.ts }}",
+              "text": "[Backlog Build] Stories Updated",
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "[Backlog Build] :pencil: Stories Updated — responding to feedback"
+                  }
+                },
+                {
+                  "type": "context",
+                  "elements": [
+                    {
+                      "type": "mrkdwn",
+                      "text": "<${{ env.ISSUE_URL }}|View Issue>"
+                    }
+                  ]
+                }
+              ]
+            }
+
+      - name: Handle failure
+        if: failure()
+        run: |
+          gh issue edit "$ISSUE_NUMBER" --repo "$GH_REPO" \
+            --add-label "ai:needs-human-review" || true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Notify Slack - Failure
+        if: failure()
+        uses: slackapi/slack-github-action@v1.27.0
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          WORKFLOW_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        with:
+          channel-id: ${{ secrets.SLACK_CHANNEL_ID }}
+          payload: |
+            {
+              "thread_ts": "${{ steps.slack-thread.outputs.ts }}",
+              "text": "[Backlog Build] Feedback Processing Failed",
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "[Backlog Build] :x: Feedback Processing Failed"
+                  }
+                },
+                {
+                  "type": "actions",
+                  "elements": [
+                    {
+                      "type": "button",
+                      "text": {
+                        "type": "plain_text",
+                        "text": "View Workflow"
+                      },
+                      "url": "${{ env.WORKFLOW_URL }}",
+                      "style": "danger"
+                    }
+                  ]
+                }
+              ]
+            }

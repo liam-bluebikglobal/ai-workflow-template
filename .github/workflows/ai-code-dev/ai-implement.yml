@@ -1,0 +1,750 @@
+# .github/workflows/ai-implement.yml
+# Security: All user-controlled content fetched via gh CLI to temp files.
+name: AI Implementation
+
+on:
+  workflow_call:
+    inputs:
+      issue_number:
+        required: true
+        type: number
+
+permissions:
+  contents: write
+  issues: write
+  pull-requests: write
+
+jobs:
+  implement:
+    name: AI Implementation
+    runs-on: self-hosted
+    timeout-minutes: 60
+
+    env:
+      ISSUE_NUMBER: ${{ inputs.issue_number }}
+      GH_REPO: ${{ github.repository }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Configure git for commits
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+      - name: Check for ai:cancel label
+        run: |
+          LABELS=$(gh issue view "$ISSUE_NUMBER" --repo "$GH_REPO" --json labels -q '.labels[].name')
+          if echo "$LABELS" | grep -q "ai:cancel"; then
+            echo "⛔ Pipeline cancelled by human"
+            gh issue comment "$ISSUE_NUMBER" --repo "$GH_REPO" \
+              --body "⛔ Pipeline cancelled — \`ai:cancel\` label detected."
+            exit 0
+          fi
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Get issue details
+        id: issue
+        run: |
+          ISSUE_JSON=$(gh issue view "$ISSUE_NUMBER" --repo "$GH_REPO" --json title,body,url)
+          ISSUE_TITLE=$(echo "$ISSUE_JSON" | jq -r '.title')
+          ISSUE_URL=$(echo "$ISSUE_JSON" | jq -r '.url')
+
+          {
+            echo "title<<EOF"
+            echo "$ISSUE_TITLE"
+            echo "EOF"
+            echo "url=$ISSUE_URL"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "$ISSUE_JSON" | jq -r '.body' > /tmp/issue-body.txt
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract metadata from issue body
+        id: meta
+        run: |
+          source .github/workflows/scripts/lib/pipeline-lib.sh
+          BODY=$(cat /tmp/issue-body.txt)
+          SLACK_THREAD_TS=$(extract_slack_thread_ts "$BODY")
+          BRANCH_NAME=$(extract_branch_name "$BODY")
+          echo "slack_ts=$SLACK_THREAD_TS" >> "$GITHUB_OUTPUT"
+          echo "branch=$BRANCH_NAME" >> "$GITHUB_OUTPUT"
+          if [ -z "$BRANCH_NAME" ]; then
+            echo "❌ No branch name found in issue body"
+            exit 1
+          fi
+
+      - name: Parse configuration from labels
+        id: config
+        run: |
+          source .github/workflows/scripts/lib/pipeline-lib.sh
+          LABELS=$(gh issue view "$ISSUE_NUMBER" --repo "$GH_REPO" --json labels -q '.labels[].name')
+          {
+            echo "retry_limit=$(parse_retry_limit "$LABELS")"
+            echo "merge_strategy=$(parse_merge_strategy "$LABELS")"
+          } >> "$GITHUB_OUTPUT"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Clean up Phase 2 labels
+        run: |
+          gh issue edit "$ISSUE_NUMBER" --repo "$GH_REPO" \
+            --remove-label "ai:design-review" || true
+          gh issue edit "$ISSUE_NUMBER" --repo "$GH_REPO" \
+            --remove-label "ai:design-approved" || true
+          gh issue edit "$ISSUE_NUMBER" --repo "$GH_REPO" \
+            --remove-label "ai:designing" || true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Add ai:implementing label
+        run: |
+          gh issue edit "$ISSUE_NUMBER" --repo "$GH_REPO" --add-label "ai:implementing"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Checkout feature branch
+        run: |
+          BRANCH_NAME="${{ steps.meta.outputs.branch }}"
+          git fetch origin "$BRANCH_NAME"
+          git checkout "$BRANCH_NAME"
+
+      - name: Notify Slack - Implementation Started
+        uses: slackapi/slack-github-action@v1.27.0
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          ISSUE_URL: ${{ steps.issue.outputs.url }}
+          RETRY_LIMIT: ${{ steps.config.outputs.retry_limit }}
+          MERGE_STRATEGY: ${{ steps.config.outputs.merge_strategy }}
+          WORKFLOW_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        with:
+          channel-id: ${{ secrets.SLACK_CHANNEL_ID }}
+          payload: |
+            {
+              "thread_ts": "${{ steps.meta.outputs.slack_ts }}",
+              "text": "[Implement 1/3] AI Implementation Started",
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "[Implement 1/3] :robot_face: AI Implementation Started"
+                  }
+                },
+                {
+                  "type": "section",
+                  "fields": [
+                    {
+                      "type": "mrkdwn",
+                      "text": "*Issue:*\n<${{ env.ISSUE_URL }}|#${{ env.ISSUE_NUMBER }}>"
+                    },
+                    {
+                      "type": "mrkdwn",
+                      "text": "*Retry Limit:*\n${{ env.RETRY_LIMIT }}"
+                    },
+                    {
+                      "type": "mrkdwn",
+                      "text": "*Merge Strategy:*\n${{ env.MERGE_STRATEGY }}"
+                    }
+                  ]
+                },
+                {
+                  "type": "context",
+                  "elements": [
+                    {
+                      "type": "mrkdwn",
+                      "text": "<${{ env.WORKFLOW_URL }}|View Workflow>"
+                    }
+                  ]
+                }
+              ]
+            }
+
+      - name: OPA Policy Check
+        run: |
+          ISSUE_BODY=$(cat /tmp/issue-body.txt)
+          LABELS=$(gh issue view "$ISSUE_NUMBER" --repo "$GH_REPO" --json labels -q '[.labels[].name]')
+
+          jq -n \
+            --arg title "$ISSUE_TITLE" \
+            --arg body "$ISSUE_BODY" \
+            --argjson labels "$LABELS" \
+            --argjson existing_pr_count 0 \
+            '{
+              issue: {
+                number: '"$ISSUE_NUMBER"',
+                title: $title,
+                body: $body
+              },
+              labels: $labels,
+              existing_pr_count: $existing_pr_count
+            }' > /tmp/issue-input.json
+
+          if ! conftest test /tmp/issue-input.json \
+            --policy policies/issue.rego \
+            --policy policies/paths.rego \
+            --output json; then
+            echo "❌ OPA policy check failed"
+            exit 1
+          fi
+          echo "✅ OPA policy check passed"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ISSUE_TITLE: ${{ steps.issue.outputs.title }}
+
+      - name: Read design docs from branch
+        run: |
+          DESIGN_FILE=$(find docs/plans -name "*_${ISSUE_NUMBER}_*_design.md" -type f 2>/dev/null | head -1)
+          PLAN_FILE=$(find docs/plans -name "*_${ISSUE_NUMBER}_*.md" -not -name "*_design.md" -type f 2>/dev/null | head -1)
+
+          if [ -n "$DESIGN_FILE" ]; then
+            cat "$DESIGN_FILE" > /tmp/design-doc.txt
+          else
+            echo "(no design document)" > /tmp/design-doc.txt
+          fi
+
+          if [ -n "$PLAN_FILE" ]; then
+            cat "$PLAN_FILE" > /tmp/implementation-plan.txt
+          else
+            echo "(no implementation plan)" > /tmp/implementation-plan.txt
+          fi
+
+          cp .claude/CLAUDE.md /tmp/claude-md.txt
+
+      - name: Run Claude implementation
+        run: |
+          cat > /tmp/claude-implement-prompt.txt << PROMPT_EOF
+          You are an autonomous implementation agent. Execute the implementation plan fully.
+
+          Read the design document from: /tmp/design-doc.txt
+          Read the implementation plan from: /tmp/implementation-plan.txt
+          Read the project context from: /tmp/claude-md.txt
+
+          Execute the plan task-by-task:
+          1. Use the Task tool to dispatch subagents for parallel/independent work
+          2. TDD: write failing test -> implement -> verify pass
+          3. Self-review after each task
+          4. Commit after each completed task
+
+          EXECUTION MODE: FULLY AUTONOMOUS
+          - This is a CI/CD environment with NO human interaction
+          - Do NOT pause or ask for confirmation
+          - Complete the entire implementation in one execution
+
+          CONSTRAINTS:
+          - Allowed extensions: .ts, .tsx, .css, .html
+          - Allowed directories: components/, services/, data/, scripts/
+          - Test files: **/*.test.ts, **/*.test.tsx, **/*.spec.ts, **/*.spec.tsx
+          - Root-level files: App.tsx, index.tsx, etc.
+          - Must NOT modify: .github/, policies/, node_modules/, .env*, package-lock.json
+
+          REQUIRED: Create git commits:
+            git add -A && git commit -m "feat: <description> - refs #$ISSUE_NUMBER"
+
+          BEFORE FINISHING (CRITICAL):
+          1. Run: git status
+          2. If ANY uncommitted changes: git add -A && git commit -m "chore: final changes - refs #$ISSUE_NUMBER"
+          3. Verify: git diff --quiet && git diff --cached --quiet
+
+          DO NOT EXIT with uncommitted changes.
+          PROMPT_EOF
+
+          claude -p "$(cat /tmp/claude-implement-prompt.txt)" --dangerously-skip-permissions \
+            --max-turns 100 > /tmp/claude-implement-output.txt 2>&1
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Verify commits were made
+        run: |
+          BRANCH_NAME="${{ steps.meta.outputs.branch }}"
+          # Check for new commits in this run (vs remote branch tip)
+          NEW_COMMITS=$(git rev-list --count "origin/$BRANCH_NAME"..HEAD 2>/dev/null || echo "0")
+          # Check for implementation commits vs develop (includes prior runs)
+          TOTAL_COMMITS=$(git rev-list --count origin/develop..HEAD 2>/dev/null || echo "0")
+
+          echo "New commits this run: $NEW_COMMITS"
+          echo "Total commits vs develop: $TOTAL_COMMITS"
+
+          if [ "$TOTAL_COMMITS" -eq 0 ]; then
+            echo "❌ Error: No implementation commits found on branch"
+            echo "--- Claude output (last 100 lines) ---"
+            tail -100 /tmp/claude-implement-output.txt 2>/dev/null || echo "(no output file)"
+            echo "--- End of Claude output ---"
+            exit 1
+          fi
+
+          if [ "$NEW_COMMITS" -eq 0 ]; then
+            echo "⚠️ No new commits this run, but branch has $TOTAL_COMMITS commit(s) vs develop"
+            echo "Implementation may have been completed in a prior run"
+          fi
+          echo "✅ Found $TOTAL_COMMITS implementation commit(s)"
+
+      - name: Verify implementation completeness
+        id: completeness
+        run: |
+          source .github/workflows/scripts/lib/pipeline-lib.sh
+
+          PLAN_FILE=$(find docs/plans -name "*_${ISSUE_NUMBER}_*.md" -not -name "*_design.md" -type f 2>/dev/null | head -1)
+          if [ -z "$PLAN_FILE" ]; then
+            echo "⚠️ No plan file found, skipping completeness check"
+            echo "completion=100" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Count expected tasks
+          TASK_COUNT=$(count_plan_tasks "$PLAN_FILE")
+          echo "📋 Plan has $TASK_COUNT tasks"
+
+          # Check for expected files
+          FILE_VERIFICATION=$(verify_plan_files_exist "$PLAN_FILE" ".")
+          FILES_TOTAL=$(echo "$FILE_VERIFICATION" | jq -r '.total')
+          FILES_FOUND=$(echo "$FILE_VERIFICATION" | jq -r '.found')
+          FILES_MISSING=$(echo "$FILE_VERIFICATION" | jq -r '.missing | length')
+
+          echo "📁 Files: $FILES_FOUND/$FILES_TOTAL created"
+
+          if [ "$FILES_MISSING" -gt 0 ]; then
+            echo "⚠️ Missing files:"
+            echo "$FILE_VERIFICATION" | jq -r '.missing[]' | while read -r f; do
+              echo "  - $f"
+            done
+          fi
+
+          # Calculate completion percentage
+          COMPLETION=$(calculate_completion "$PLAN_FILE" ".")
+          echo "📊 Implementation completion: ${COMPLETION}%"
+          echo "completion=$COMPLETION" >> "$GITHUB_OUTPUT"
+
+          # Warn but don't fail if below threshold (self-review should catch issues)
+          if [ "$COMPLETION" -lt 50 ]; then
+            echo "⚠️ Warning: Implementation appears incomplete (${COMPLETION}%)"
+          fi
+
+      - name: Verify build passes
+        run: |
+          echo "🔨 Running build verification..."
+          if ! npm run build; then
+            echo "❌ Build failed"
+            exit 1
+          fi
+          echo "✅ Build passed"
+
+      - name: Verify tests pass
+        run: |
+          echo "🧪 Running test verification..."
+          if ! npm run test; then
+            echo "❌ Tests failed"
+            exit 1
+          fi
+          echo "✅ Tests passed"
+
+      - name: Self-review loop
+        id: self-review
+        run: |
+          RETRY_LIMIT="${{ steps.config.outputs.retry_limit }}"
+          REVIEW_COUNT=0
+          FINAL_VERDICT="APPROVED"
+          BRANCH_NAME="${{ steps.meta.outputs.branch }}"
+
+          while [ "$REVIEW_COUNT" -lt "$RETRY_LIMIT" ]; do
+            REVIEW_COUNT=$((REVIEW_COUNT + 1))
+            echo "🔍 Self-review attempt $REVIEW_COUNT/$RETRY_LIMIT"
+
+            # Generate diff for review
+            git diff "origin/$BRANCH_NAME"..HEAD > /tmp/implementation-diff.txt 2>/dev/null || \
+              git diff origin/develop..HEAD > /tmp/implementation-diff.txt
+
+            # Run review
+            cat > /tmp/claude-review-prompt.txt << 'REVIEW_EOF'
+          Review this implementation diff for correctness.
+
+          Read the diff from: /tmp/implementation-diff.txt
+          Read the design document from: /tmp/design-doc.txt
+
+          Check for:
+          1. Code correctness and logic errors
+          2. Adherence to the design document
+          3. Security vulnerabilities
+          4. Test coverage
+          5. Path constraints (only .ts, .tsx, .css, .html in allowed dirs)
+
+          Output ONLY one of:
+
+          VERDICT: APPROVED
+
+          Or:
+
+          VERDICT: CHANGES_REQUESTED
+          FIX_1: <specific fix>
+          FIX_2: <specific fix>
+          REVIEW_EOF
+
+            REVIEW_OUTPUT=$(claude -p "$(cat /tmp/claude-review-prompt.txt)" \
+              --dangerously-skip-permissions --max-turns 25 2>&1)
+            echo "$REVIEW_OUTPUT" > /tmp/review-output.txt
+
+            if echo "$REVIEW_OUTPUT" | grep -q "VERDICT: APPROVED"; then
+              echo "✅ Self-review APPROVED on attempt $REVIEW_COUNT"
+              FINAL_VERDICT="APPROVED"
+              break
+            fi
+
+            echo "⚠️ Self-review requested changes on attempt $REVIEW_COUNT"
+
+            # Apply fixes
+            cat > /tmp/claude-fix-prompt.txt << 'FIX_EOF'
+          Fix the review feedback.
+
+          Read the review from: /tmp/review-output.txt
+
+          Apply fixes, then run: npm run build && npm run test
+
+          Commit: git add -A && git commit -m "fix: address self-review feedback"
+
+          CONSTRAINTS:
+          - Only modify .ts, .tsx, .css, .html files
+          - Allowed directories: components/, services/, data/, scripts/
+          - Must NOT modify: .github/, policies/, node_modules/, .env*, package-lock.json
+
+          BEFORE FINISHING (CRITICAL):
+          1. Verify: git status shows "nothing to commit"
+          2. If changes exist: git add -A && git commit -m "fix: address self-review feedback - refs #$ISSUE_NUMBER"
+
+          DO NOT EXIT with uncommitted changes.
+          FIX_EOF
+
+            claude -p "$(cat /tmp/claude-fix-prompt.txt)" --dangerously-skip-permissions \
+              --max-turns 50 > /tmp/claude-fix-output.txt 2>&1
+          done
+
+          if [ "$REVIEW_COUNT" -ge "$RETRY_LIMIT" ] && [ "$FINAL_VERDICT" != "APPROVED" ]; then
+            FINAL_VERDICT="EXCEEDED_LIMIT"
+          fi
+
+          {
+            echo "verdict=$FINAL_VERDICT"
+            echo "attempts=$REVIEW_COUNT"
+          } >> "$GITHUB_OUTPUT"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Notify Slack - Self-Review Result
+        uses: slackapi/slack-github-action@v1.27.0
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          VERDICT: ${{ steps.self-review.outputs.verdict }}
+          ATTEMPTS: ${{ steps.self-review.outputs.attempts }}
+          RETRY_LIMIT: ${{ steps.config.outputs.retry_limit }}
+        with:
+          channel-id: ${{ secrets.SLACK_CHANNEL_ID }}
+          payload: |
+            {
+              "thread_ts": "${{ steps.meta.outputs.slack_ts }}",
+              "text": "[Implement 2/3] Self-Review: ${{ env.VERDICT }}",
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "[Implement 2/3] :mag: Self-Review: *${{ env.VERDICT }}* (attempt ${{ env.ATTEMPTS }}/${{ env.RETRY_LIMIT }})"
+                  }
+                }
+              ]
+            }
+
+      - name: Commit any remaining changes
+        run: |
+          echo "🔍 Checking for uncommitted changes..."
+          git status --short
+
+          if ! git diff --quiet || ! git diff --cached --quiet; then
+            echo "⚠️ Found uncommitted changes, committing..."
+            git add -A
+            git commit -m "chore: commit remaining implementation changes - refs #$ISSUE_NUMBER"
+            echo "✅ Committed remaining changes"
+          else
+            echo "✅ Working directory is clean"
+          fi
+
+      - name: Sync with develop and push
+        run: |
+          BRANCH_NAME="${{ steps.meta.outputs.branch }}"
+          git fetch origin develop
+
+          if git rebase origin/develop; then
+            echo "✅ Rebase succeeded cleanly"
+          else
+            echo "⚠️ Rebase had conflicts, using Claude to resolve..."
+            git rebase --abort
+
+            # Use merge instead so Claude can resolve conflicts
+            if git merge origin/develop --no-commit --no-ff 2>/dev/null; then
+              git commit -m "chore: merge develop into $BRANCH_NAME - refs #$ISSUE_NUMBER"
+              echo "✅ Merge succeeded cleanly"
+            else
+              # Capture conflicting files
+              CONFLICTS=$(git diff --name-only --diff-filter=U)
+              echo "Conflicting files:"
+              echo "$CONFLICTS"
+
+              # Let Claude resolve each conflict
+              for file in $CONFLICTS; do
+                echo "Resolving: $file"
+                cat > /tmp/claude-conflict-prompt.txt << CONFLICT_EOF
+          You are resolving a git merge conflict in file: $file
+          The current branch ($BRANCH_NAME) has implementation changes for issue #$ISSUE_NUMBER.
+          The develop branch has other changes that were merged independently.
+          Rules:
+          - Keep ALL changes from BOTH sides where possible
+          - For true conflicts, prefer the feature branch implementation
+          - Remove all conflict markers
+          - The result must be valid, compilable code
+          Read the file '$file', resolve the conflicts, and write the fixed version.
+          CONFLICT_EOF
+
+                claude -p "$(cat /tmp/claude-conflict-prompt.txt)" --dangerously-skip-permissions \
+                  --max-turns 10 > /tmp/claude-conflict-output.txt 2>&1
+
+                if git diff --check "$file" 2>/dev/null | grep -q "conflict"; then
+                  echo "❌ Claude failed to resolve $file"
+                  git merge --abort || true
+                  exit 1
+                fi
+                git add "$file"
+              done
+
+              git commit -m "chore: merge develop with resolved conflicts - refs #$ISSUE_NUMBER"
+              echo "✅ Conflicts resolved by Claude"
+            fi
+          fi
+
+          git push -u origin "$BRANCH_NAME" --force-with-lease
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create Pull Request
+        id: create-pr
+        run: |
+          ISSUE_TITLE=$(gh issue view "$ISSUE_NUMBER" --repo "$GH_REPO" --json title -q '.title')
+          BRANCH_NAME="${{ steps.meta.outputs.branch }}"
+          RETRY_LIMIT="${{ steps.config.outputs.retry_limit }}"
+          MERGE_STRATEGY="${{ steps.config.outputs.merge_strategy }}"
+          VERDICT="${{ steps.self-review.outputs.verdict }}"
+          ATTEMPTS="${{ steps.self-review.outputs.attempts }}"
+          REPO_URL="${{ github.server_url }}/${{ github.repository }}"
+
+          DESIGN_FILE=$(find docs/plans -name "*_${ISSUE_NUMBER}_*_design.md" -type f 2>/dev/null | head -1)
+          PLAN_FILE=$(find docs/plans -name "*_${ISSUE_NUMBER}_*.md" -not -name "*_design.md" -type f 2>/dev/null | head -1)
+
+          {
+            echo "## Summary"
+            echo "Automated implementation for issue #$ISSUE_NUMBER."
+            echo ""
+            echo "Closes #$ISSUE_NUMBER"
+            echo ""
+            echo "## Design"
+            [ -n "$DESIGN_FILE" ] && echo "- [Design Document]($REPO_URL/blob/$BRANCH_NAME/$DESIGN_FILE)"
+            [ -n "$PLAN_FILE" ] && echo "- [Implementation Plan]($REPO_URL/blob/$BRANCH_NAME/$PLAN_FILE)"
+            echo ""
+            echo "## Self-Review"
+            echo "- Attempts: $ATTEMPTS/$RETRY_LIMIT"
+            echo "- Final verdict: $VERDICT"
+            echo ""
+            echo "## Configuration"
+            echo "- Retry Limit: $RETRY_LIMIT"
+            echo "- Merge Strategy: $MERGE_STRATEGY"
+            echo ""
+            echo "---"
+            echo "Generated by AI Automation Pipeline v2"
+          } > /tmp/pr-body.md
+
+          # Check for existing PR on this branch
+          EXISTING_PR=$(gh pr list --head "$BRANCH_NAME" --base develop --repo "$GH_REPO" --json number,url --jq '.[0]' 2>/dev/null || echo "")
+
+          if [ -n "$EXISTING_PR" ] && [ "$EXISTING_PR" != "null" ]; then
+            PR_NUMBER=$(echo "$EXISTING_PR" | jq -r '.number')
+            PR_URL=$(echo "$EXISTING_PR" | jq -r '.url')
+            echo "📝 Updating existing PR #$PR_NUMBER"
+            gh pr edit "$PR_NUMBER" --repo "$GH_REPO" \
+              --title "$ISSUE_TITLE" \
+              --body-file /tmp/pr-body.md
+          else
+            echo "🆕 Creating new PR"
+            PR_RESPONSE=$(gh api "repos/$GH_REPO/pulls" \
+              --method POST \
+              --field title="$ISSUE_TITLE" \
+              --field body="$(cat /tmp/pr-body.md)" \
+              --field head="$BRANCH_NAME" \
+              --field base="develop")
+
+            PR_NUMBER=$(echo "$PR_RESPONSE" | jq -r '.number')
+            PR_URL=$(echo "$PR_RESPONSE" | jq -r '.html_url')
+
+            gh api "repos/$GH_REPO/issues/$PR_NUMBER/labels" \
+              --method POST \
+              --field labels[]="ai:created" || true
+          fi
+
+          {
+            echo "pr_number=$PR_NUMBER"
+            echo "pr_url=$PR_URL"
+          } >> "$GITHUB_OUTPUT"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Update issue body - Phase 3 complete
+        run: |
+          PR_URL="${{ steps.create-pr.outputs.pr_url }}"
+          PR_NUMBER="${{ steps.create-pr.outputs.pr_number }}"
+
+          gh issue view "$ISSUE_NUMBER" --repo "$GH_REPO" --json body -q '.body' \
+            > /tmp/current-body.txt
+
+          sed \
+            -e "s|| 3\. Implement | .* |/| 3. Implement | ✅ Complete | [PR #$PR_NUMBER]($PR_URL) ||" \
+            -e "s|| 4\. PR Review | .* |/| 4. PR Review | 🔄 In Review | [PR #$PR_NUMBER]($PR_URL) ||" \
+            /tmp/current-body.txt > /tmp/updated-body.md 2>/dev/null || \
+            cp /tmp/current-body.txt /tmp/updated-body.md
+
+          gh issue edit "$ISSUE_NUMBER" --repo "$GH_REPO" --body-file /tmp/updated-body.md
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Remove ai:implementing label
+        run: |
+          gh issue edit "$ISSUE_NUMBER" --repo "$GH_REPO" \
+            --remove-label "ai:implementing" || true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Get PR stats
+        id: stats
+        run: |
+          PR_NUMBER="${{ steps.create-pr.outputs.pr_number }}"
+          FILES_CHANGED=$(gh pr view "$PR_NUMBER" --repo "$GH_REPO" --json files -q '.files | length')
+          ADDITIONS=$(gh pr view "$PR_NUMBER" --repo "$GH_REPO" --json additions -q '.additions')
+          DELETIONS=$(gh pr view "$PR_NUMBER" --repo "$GH_REPO" --json deletions -q '.deletions')
+
+          {
+            echo "files_changed=$FILES_CHANGED"
+            echo "additions=$ADDITIONS"
+            echo "deletions=$DELETIONS"
+          } >> "$GITHUB_OUTPUT"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Notify Slack - PR Created
+        uses: slackapi/slack-github-action@v1.27.0
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          PR_URL: ${{ steps.create-pr.outputs.pr_url }}
+          PR_NUMBER: ${{ steps.create-pr.outputs.pr_number }}
+          FILES: ${{ steps.stats.outputs.files_changed }}
+          ADDS: ${{ steps.stats.outputs.additions }}
+          DELS: ${{ steps.stats.outputs.deletions }}
+        with:
+          channel-id: ${{ secrets.SLACK_CHANNEL_ID }}
+          payload: |
+            {
+              "thread_ts": "${{ steps.meta.outputs.slack_ts }}",
+              "text": "[Implement 3/3] PR Created #${{ env.PR_NUMBER }}",
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "[Implement 3/3] :white_check_mark: PR Created"
+                  }
+                },
+                {
+                  "type": "section",
+                  "fields": [
+                    {
+                      "type": "mrkdwn",
+                      "text": "*PR:*\n<${{ env.PR_URL }}|#${{ env.PR_NUMBER }}>"
+                    },
+                    {
+                      "type": "mrkdwn",
+                      "text": "*Branch:*\n`${{ steps.meta.outputs.branch }}`"
+                    },
+                    {
+                      "type": "mrkdwn",
+                      "text": "*Files Changed:*\n${{ env.FILES }}"
+                    },
+                    {
+                      "type": "mrkdwn",
+                      "text": "*Lines:*\n+${{ env.ADDS }} / -${{ env.DELS }}"
+                    }
+                  ]
+                },
+                {
+                  "type": "context",
+                  "elements": [
+                    {
+                      "type": "mrkdwn",
+                      "text": "Awaiting human PR review"
+                    }
+                  ]
+                }
+              ]
+            }
+
+      - name: Handle failure
+        if: failure() || cancelled()
+        run: |
+          gh issue edit "$ISSUE_NUMBER" --repo "$GH_REPO" \
+            --remove-label "ai:implementing" || true
+          gh issue edit "$ISSUE_NUMBER" --repo "$GH_REPO" \
+            --add-label "ai:needs-human-review" || true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Notify Slack - Failure
+        if: failure() || cancelled()
+        uses: slackapi/slack-github-action@v1.27.0
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          ISSUE_URL: ${{ steps.issue.outputs.url }}
+          WORKFLOW_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        with:
+          channel-id: ${{ secrets.SLACK_CHANNEL_ID }}
+          payload: |
+            {
+              "thread_ts": "${{ steps.meta.outputs.slack_ts }}",
+              "text": "[Implement] Implementation Failed",
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "[Implement] :x: Implementation Failed"
+                  }
+                },
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "*Issue:* <${{ env.ISSUE_URL }}|#${{ env.ISSUE_NUMBER }}>"
+                  }
+                },
+                {
+                  "type": "actions",
+                  "elements": [
+                    {
+                      "type": "button",
+                      "text": {
+                        "type": "plain_text",
+                        "text": "View Workflow"
+                      },
+                      "url": "${{ env.WORKFLOW_URL }}",
+                      "style": "danger"
+                    }
+                  ]
+                }
+              ]
+            }

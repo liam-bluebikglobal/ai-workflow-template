@@ -1,0 +1,454 @@
+# .github/workflows/ai-design.yml
+# Security note: All user-controlled content (issue body/title) is fetched via
+# gh CLI and saved to temp files or shell variables. No github.event.issue.*
+# expressions appear in run: blocks.
+name: AI Design
+
+on:
+  workflow_call:
+    inputs:
+      issue_number:
+        required: true
+        type: number
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  design:
+    name: Generate Design
+    runs-on: self-hosted
+    timeout-minutes: 30
+
+    env:
+      ISSUE_NUMBER: ${{ inputs.issue_number }}
+      GH_REPO: ${{ github.repository }}
+      REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Configure git for commits
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+      - name: Check for ai:cancel label
+        run: |
+          LABELS=$(gh issue view "$ISSUE_NUMBER" --repo "$GH_REPO" --json labels -q '.labels[].name')
+          if echo "$LABELS" | grep -q "ai:cancel"; then
+            echo "⛔ Pipeline cancelled by human"
+            gh issue comment "$ISSUE_NUMBER" --repo "$GH_REPO" \
+              --body "⛔ Pipeline cancelled — \`ai:cancel\` label detected."
+            exit 0
+          fi
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Get issue details
+        id: issue
+        run: |
+          ISSUE_JSON=$(gh issue view "$ISSUE_NUMBER" --repo "$GH_REPO" --json title,body,url)
+          ISSUE_TITLE=$(echo "$ISSUE_JSON" | jq -r '.title')
+          ISSUE_URL=$(echo "$ISSUE_JSON" | jq -r '.url')
+
+          {
+            echo "title<<EOF"
+            echo "$ISSUE_TITLE"
+            echo "EOF"
+            echo "url=$ISSUE_URL"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "$ISSUE_JSON" | jq -r '.body' > /tmp/issue-body-approved.txt
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Slack thread_ts from body
+        id: slack-thread
+        run: |
+          source .github/workflows/scripts/lib/pipeline-lib.sh
+          SLACK_THREAD_TS=$(extract_slack_thread_ts "$(cat /tmp/issue-body-approved.txt)")
+          echo "ts=$SLACK_THREAD_TS" >> "$GITHUB_OUTPUT"
+
+      - name: Parse configuration from labels
+        id: config
+        run: |
+          source .github/workflows/scripts/lib/pipeline-lib.sh
+          LABELS=$(gh issue view "$ISSUE_NUMBER" --repo "$GH_REPO" --json labels -q '.labels[].name')
+          {
+            echo "retry_limit=$(parse_retry_limit "$LABELS")"
+            echo "merge_strategy=$(parse_merge_strategy "$LABELS")"
+            echo "is_bug=$(parse_is_bug "$LABELS")"
+          } >> "$GITHUB_OUTPUT"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Clean up Phase 1 labels
+        run: |
+          gh issue edit "$ISSUE_NUMBER" --repo "$GH_REPO" \
+            --remove-label "ai:survey-review" || true
+          gh issue edit "$ISSUE_NUMBER" --repo "$GH_REPO" \
+            --remove-label "ai:survey-approved" || true
+          gh issue edit "$ISSUE_NUMBER" --repo "$GH_REPO" \
+            --remove-label "ai:survey-enhance" || true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Add ai:designing label
+        run: |
+          gh issue edit "$ISSUE_NUMBER" --repo "$GH_REPO" --add-label "ai:designing"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Generate branch name
+        id: branch
+        run: |
+          source .github/workflows/scripts/lib/pipeline-lib.sh
+          IS_BUG="${{ steps.config.outputs.is_bug }}"
+          ISSUE_TITLE=$(gh issue view "$ISSUE_NUMBER" --repo "$GH_REPO" --json title -q '.title')
+          BRANCH_NAME=$(generate_branch_name "$ISSUE_NUMBER" "$ISSUE_TITLE" "$IS_BUG")
+          echo "name=$BRANCH_NAME" >> "$GITHUB_OUTPUT"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Generate file name prefix
+        id: files
+        run: |
+          source .github/workflows/scripts/lib/pipeline-lib.sh
+          ISSUE_TITLE=$(gh issue view "$ISSUE_NUMBER" --repo "$GH_REPO" --json title -q '.title')
+          PATHS=$(generate_plan_paths "$ISSUE_NUMBER" "$ISSUE_TITLE")
+          FILE_PREFIX=$(echo "$PATHS" | sed -n '1p')
+          DESIGN_FILE=$(echo "$PATHS" | sed -n '2p')
+          PLAN_FILE=$(echo "$PATHS" | sed -n '3p')
+          {
+            echo "prefix=$FILE_PREFIX"
+            echo "design=$DESIGN_FILE"
+            echo "plan=$PLAN_FILE"
+          } >> "$GITHUB_OUTPUT"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Clean up existing branch if present
+        run: |
+          BRANCH_NAME="${{ steps.branch.outputs.name }}"
+          if git ls-remote --heads origin "$BRANCH_NAME" | grep -q "$BRANCH_NAME"; then
+            echo "🧹 Found existing remote branch, cleaning up..."
+
+            EXISTING_PR=$(gh pr list --repo "$GH_REPO" --head "$BRANCH_NAME" --json number -q '.[0].number')
+            if [ -n "$EXISTING_PR" ]; then
+              gh pr close "$EXISTING_PR" --repo "$GH_REPO" \
+                --comment "Closing for re-design. A new branch will be created." || true
+            fi
+
+            git push origin --delete "$BRANCH_NAME" || true
+          fi
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create branch from develop
+        run: |
+          git fetch origin develop
+          git checkout -b "${{ steps.branch.outputs.name }}" origin/develop
+
+      - name: Notify Slack - Design Started
+        uses: slackapi/slack-github-action@v1.27.0
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          ISSUE_URL: ${{ steps.issue.outputs.url }}
+        with:
+          channel-id: ${{ secrets.SLACK_CHANNEL_ID }}
+          payload: |
+            {
+              "thread_ts": "${{ steps.slack-thread.outputs.ts }}",
+              "text": "[Design 1/N] Design & Plan Generation Started",
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "[Design 1/N] :pencil: Design & Plan Generation Started"
+                  }
+                },
+                {
+                  "type": "section",
+                  "fields": [
+                    {
+                      "type": "mrkdwn",
+                      "text": "*Issue:*\n<${{ env.ISSUE_URL }}|#${{ env.ISSUE_NUMBER }}>"
+                    },
+                    {
+                      "type": "mrkdwn",
+                      "text": "*Branch:*\n`${{ steps.branch.outputs.name }}`"
+                    }
+                  ]
+                }
+              ]
+            }
+
+      - name: Prepare Claude context files
+        run: |
+          cp .claude/CLAUDE.md /tmp/claude-md.txt
+
+          find . -type f \( -name "*.ts" -o -name "*.tsx" -o -name "*.css" \) \
+            -not -path "*/node_modules/*" -not -path "*/dist/*" \
+            > /tmp/codebase-tree.txt
+
+          mkdir -p docs/plans
+
+      - name: Run Claude design generation
+        run: |
+          DESIGN_FILE="${{ steps.files.outputs.design }}"
+
+          cat > /tmp/claude-design-prompt.txt << PROMPT_EOF
+          Use the /superpowers:brainstorm skill to write a design document.
+
+          Read the approved survey from: /tmp/issue-body-approved.txt
+          Read the project context from: /tmp/claude-md.txt
+          Read the codebase structure from: /tmp/codebase-tree.txt
+
+          Write the design document to: $DESIGN_FILE
+
+          The design document should cover:
+          - Overview & goals
+          - Architecture decisions with rationale
+          - Component design (new/modified)
+          - Data flow changes
+          - Type definitions (BilingualText patterns)
+          - Edge cases and error handling
+
+          CONSTRAINTS:
+          - Allowed extensions: .ts, .tsx, .css, .html
+          - Allowed directories: components/, services/, data/, scripts/
+          - Must follow existing codebase patterns
+          - Bilingual support (BilingualText) for all user-facing text
+
+          IMPORTANT: Write the file directly using the Write tool.
+          After writing the file, output just: DESIGN_COMPLETE
+          PROMPT_EOF
+
+          claude -p "$(cat /tmp/claude-design-prompt.txt)" --dangerously-skip-permissions --max-turns 50 \
+            > /tmp/claude-design-output.txt 2>&1
+
+          if [ ! -f "$DESIGN_FILE" ]; then
+            echo "⚠️ Design file not created by Claude, saving output as design"
+            cp /tmp/claude-design-output.txt "$DESIGN_FILE"
+          fi
+          echo "✅ Design document created: $DESIGN_FILE"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Run Claude plan generation
+        run: |
+          DESIGN_FILE="${{ steps.files.outputs.design }}"
+          PLAN_FILE="${{ steps.files.outputs.plan }}"
+
+          cat > /tmp/claude-plan-prompt.txt << PROMPT_EOF
+          Use the /superpowers:writing-plans skill to write an implementation plan.
+
+          Read the project context from: /tmp/claude-md.txt
+          Read the design document from: $DESIGN_FILE
+
+          Write the plan to: $PLAN_FILE
+
+          The plan MUST follow the writing-plans format:
+          - Header with Goal, Architecture, Tech Stack
+          - Bite-sized tasks (each step is one action)
+          - TDD workflow: write failing test -> verify fail -> implement -> verify pass -> commit
+          - Exact file paths, complete code in plan, exact commands with expected output
+
+          > **For Claude:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement
+          > this plan task-by-task.
+
+          CONSTRAINTS:
+          - Allowed extensions: .ts, .tsx, .css, .html
+          - Allowed directories: components/, services/, data/, scripts/
+
+          IMPORTANT: Write the file directly using the Write tool.
+          After writing the file, output just: PLAN_COMPLETE
+          PROMPT_EOF
+
+          claude -p "$(cat /tmp/claude-plan-prompt.txt)" --dangerously-skip-permissions --max-turns 50 \
+            > /tmp/claude-plan-output.txt 2>&1
+
+          if [ ! -f "$PLAN_FILE" ]; then
+            echo "⚠️ Plan file not created by Claude, saving output as plan"
+            cp /tmp/claude-plan-output.txt "$PLAN_FILE"
+          fi
+          echo "✅ Implementation plan created: $PLAN_FILE"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Commit and push design files
+        run: |
+          git add docs/plans/
+          git commit -m "docs: add design and plan for #$ISSUE_NUMBER"
+          git push -u origin "${{ steps.branch.outputs.name }}"
+
+      - name: Update issue body with links and branch
+        run: |
+          BRANCH_NAME="${{ steps.branch.outputs.name }}"
+          DESIGN_FILE="${{ steps.files.outputs.design }}"
+          PLAN_FILE="${{ steps.files.outputs.plan }}"
+          DESIGN_LINK="$REPO_URL/blob/$BRANCH_NAME/$DESIGN_FILE"
+          PLAN_LINK="$REPO_URL/blob/$BRANCH_NAME/$PLAN_FILE"
+
+          # Read current body via gh CLI (safe)
+          gh issue view "$ISSUE_NUMBER" --repo "$GH_REPO" --json body -q '.body' \
+            > /tmp/current-body.txt
+
+          CURRENT_BODY=$(cat /tmp/current-body.txt)
+
+          # Add branch HTML comment if not present
+          if ! echo "$CURRENT_BODY" | grep -q "<!-- branch:"; then
+            {
+              echo "<!-- branch:${BRANCH_NAME} -->"
+              echo "$CURRENT_BODY"
+            } > /tmp/updated-body.md
+          else
+            echo "$CURRENT_BODY" > /tmp/updated-body.md
+          fi
+
+          # Update pipeline status table using sed on the file
+          sed -i '' \
+            -e "s/| 1\. Survey | .* |/| 1. Survey | ✅ Approved | -- |/" \
+            /tmp/updated-body.md 2>/dev/null || true
+
+          # Replace design status line
+          sed -i '' \
+            "s|| 2\. Design | .* |/| 2. Design | 🔄 In Review | [Design]($DESIGN_LINK) · [Plan]($PLAN_LINK) |" \
+            /tmp/updated-body.md 2>/dev/null || true
+
+          gh issue edit "$ISSUE_NUMBER" --repo "$GH_REPO" --body-file /tmp/updated-body.md
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Post design summary comment
+        run: |
+          BRANCH_NAME="${{ steps.branch.outputs.name }}"
+          DESIGN_FILE="${{ steps.files.outputs.design }}"
+          PLAN_FILE="${{ steps.files.outputs.plan }}"
+
+          {
+            echo "## 📝 Design & Plan Generated"
+            echo ""
+            echo "**Branch:** \`$BRANCH_NAME\`"
+            echo ""
+            echo "| Document | Link |"
+            echo "|----------|------|"
+            echo "| Design Document | [$DESIGN_FILE]($REPO_URL/blob/$BRANCH_NAME/$DESIGN_FILE) |"
+            echo "| Implementation Plan | [$PLAN_FILE]($REPO_URL/blob/$BRANCH_NAME/$PLAN_FILE) |"
+            echo ""
+            echo "---"
+            echo "**Next steps:**"
+            echo "- Review the design and plan documents on the branch"
+            echo "- Post comments on this issue with feedback"
+            echo "- When satisfied, add the \`ai:design-approved\` label to proceed to implementation"
+          } > /tmp/design-comment.md
+
+          gh issue comment "$ISSUE_NUMBER" --repo "$GH_REPO" --body-file /tmp/design-comment.md
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Remove ai:designing, add ai:design-review
+        run: |
+          gh issue edit "$ISSUE_NUMBER" --repo "$GH_REPO" \
+            --remove-label "ai:designing" || true
+          gh issue edit "$ISSUE_NUMBER" --repo "$GH_REPO" \
+            --add-label "ai:design-review"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Notify Slack - Design Ready
+        uses: slackapi/slack-github-action@v1.27.0
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          ISSUE_URL: ${{ steps.issue.outputs.url }}
+        with:
+          channel-id: ${{ secrets.SLACK_CHANNEL_ID }}
+          payload: |
+            {
+              "thread_ts": "${{ steps.slack-thread.outputs.ts }}",
+              "text": "[Design] Design & Plan Ready for Review",
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "[Design 1/N] :pencil: Design & Plan Generated — awaiting review"
+                  }
+                },
+                {
+                  "type": "section",
+                  "fields": [
+                    {
+                      "type": "mrkdwn",
+                      "text": "*Branch:*\n`${{ steps.branch.outputs.name }}`"
+                    },
+                    {
+                      "type": "mrkdwn",
+                      "text": "*Issue:*\n<${{ env.ISSUE_URL }}|#${{ env.ISSUE_NUMBER }}>"
+                    }
+                  ]
+                },
+                {
+                  "type": "context",
+                  "elements": [
+                    {
+                      "type": "mrkdwn",
+                      "text": "Post comments with feedback, or add `ai:design-approved` to proceed"
+                    }
+                  ]
+                }
+              ]
+            }
+
+      - name: Handle failure
+        if: failure() || cancelled()
+        run: |
+          gh issue edit "$ISSUE_NUMBER" --repo "$GH_REPO" \
+            --remove-label "ai:designing" || true
+          gh issue edit "$ISSUE_NUMBER" --repo "$GH_REPO" \
+            --add-label "ai:needs-human-review" || true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Notify Slack - Failure
+        if: failure() || cancelled()
+        uses: slackapi/slack-github-action@v1.27.0
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          WORKFLOW_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        with:
+          channel-id: ${{ secrets.SLACK_CHANNEL_ID }}
+          payload: |
+            {
+              "thread_ts": "${{ steps.slack-thread.outputs.ts }}",
+              "text": "[Design] Design Generation Failed",
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "[Design] :x: Design Generation Failed"
+                  }
+                },
+                {
+                  "type": "actions",
+                  "elements": [
+                    {
+                      "type": "button",
+                      "text": {
+                        "type": "plain_text",
+                        "text": "View Workflow"
+                      },
+                      "url": "${{ env.WORKFLOW_URL }}",
+                      "style": "danger"
+                    }
+                  ]
+                }
+              ]
+            }

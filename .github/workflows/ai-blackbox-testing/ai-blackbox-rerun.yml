@@ -1,0 +1,345 @@
+# .github/workflows/ai-blackbox-testing/ai-blackbox-rerun.yml
+# Security note: All user-controlled content (issue body/title) is fetched via
+# gh CLI and saved to temp files. No github.event.issue.* in run: blocks.
+# Rerun triggers a new round of exploratory testing on the same branch.
+name: AI Blackbox Rerun
+
+on:
+  workflow_call:
+    inputs:
+      issue_number:
+        required: true
+        type: number
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  rerun:
+    name: Rerun Exploratory Testing
+    runs-on: self-hosted
+
+    env:
+      ISSUE_NUMBER: ${{ inputs.issue_number }}
+      GH_REPO: ${{ github.repository }}
+      REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Configure git for commits
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+      - name: Check for ai:cancel label
+        run: |
+          LABELS=$(gh issue view "$ISSUE_NUMBER" --repo "$GH_REPO" --json labels -q '.labels[].name')
+          if echo "$LABELS" | grep -q "ai:cancel"; then
+            echo "⛔ Pipeline cancelled by human"
+            gh issue comment "$ISSUE_NUMBER" --repo "$GH_REPO" \
+              --body "⛔ Blackbox testing pipeline cancelled — \`ai:cancel\` label detected."
+            exit 0
+          fi
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Get issue details and extract branch
+        id: issue
+        run: |
+          ISSUE_JSON=$(gh issue view "$ISSUE_NUMBER" --repo "$GH_REPO" --json body,url)
+          ISSUE_URL=$(echo "$ISSUE_JSON" | jq -r '.url')
+          echo "url=$ISSUE_URL" >> "$GITHUB_OUTPUT"
+
+          echo "$ISSUE_JSON" | jq -r '.body' > /tmp/issue-body.txt
+
+          source .github/workflows/scripts/lib/pipeline-lib.sh
+          BRANCH_NAME=$(extract_branch_name "$(cat /tmp/issue-body.txt)")
+          echo "branch=$BRANCH_NAME" >> "$GITHUB_OUTPUT"
+
+          if [ -z "$BRANCH_NAME" ]; then
+            echo "❌ No branch name found in issue body"
+            exit 1
+          fi
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Slack thread_ts
+        id: slack-thread
+        run: |
+          source .github/workflows/scripts/lib/pipeline-lib.sh
+          SLACK_THREAD_TS=$(extract_slack_thread_ts "$(cat /tmp/issue-body.txt)")
+          echo "ts=$SLACK_THREAD_TS" >> "$GITHUB_OUTPUT"
+
+      - name: Clean up previous labels
+        run: |
+          gh issue edit "$ISSUE_NUMBER" --repo "$GH_REPO" \
+            --remove-label "ai:blackbox-complete" || true
+          gh issue edit "$ISSUE_NUMBER" --repo "$GH_REPO" \
+            --remove-label "ai:blackbox-rerun" || true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Add ai:blackbox-exploring label
+        run: |
+          gh issue edit "$ISSUE_NUMBER" --repo "$GH_REPO" --add-label "ai:blackbox-exploring"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Checkout findings branch
+        run: |
+          BRANCH_NAME="${{ steps.issue.outputs.branch }}"
+          git fetch origin "$BRANCH_NAME"
+          git checkout "$BRANCH_NAME"
+
+      - name: Determine round number
+        id: round
+        run: |
+          FINDINGS_DIR="docs/tests/${ISSUE_NUMBER}"
+          # Count existing round-N directories
+          ROUND_COUNT=$(find "$FINDINGS_DIR" -maxdepth 1 -type d -name "round-*" | wc -l | tr -d ' ')
+          NEXT_ROUND=$((ROUND_COUNT + 2))
+          echo "number=$NEXT_ROUND" >> "$GITHUB_OUTPUT"
+          echo "dir=$FINDINGS_DIR/round-$NEXT_ROUND" >> "$GITHUB_OUTPUT"
+          mkdir -p "$FINDINGS_DIR/round-$NEXT_ROUND"
+
+      - name: Notify Slack - Rerun Started
+        uses: slackapi/slack-github-action@v1.27.0
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          ISSUE_URL: ${{ steps.issue.outputs.url }}
+        with:
+          channel-id: ${{ secrets.SLACK_CHANNEL_ID }}
+          payload: |
+            {
+              "thread_ts": "${{ steps.slack-thread.outputs.ts }}",
+              "text": "[Blackbox Rerun] Round ${{ steps.round.outputs.number }} Started",
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "[Blackbox Rerun] :detective: Round ${{ steps.round.outputs.number }} — Re-exploration Started"
+                  }
+                },
+                {
+                  "type": "section",
+                  "fields": [
+                    {
+                      "type": "mrkdwn",
+                      "text": "*Issue:*\n<${{ env.ISSUE_URL }}|#${{ env.ISSUE_NUMBER }}>"
+                    },
+                    {
+                      "type": "mrkdwn",
+                      "text": "*Branch:*\n`${{ steps.issue.outputs.branch }}`"
+                    }
+                  ]
+                }
+              ]
+            }
+
+      - name: Run Claude re-exploration
+        run: |
+          ROUND_DIR="${{ steps.round.outputs.dir }}"
+          ROUND_NUM="${{ steps.round.outputs.number }}"
+          FINDINGS_DIR="docs/tests/${ISSUE_NUMBER}"
+
+          # List previous findings for context
+          PREV_FINDINGS=$(find "$FINDINGS_DIR" -maxdepth 1 -name "*.md" -type f | sed 's/^/- /' || echo "- (none)")
+
+          cat > /tmp/claude-rerun-prompt.txt << PROMPT_EOF
+          You are a QA tester performing round ${ROUND_NUM} of exploratory blackbox testing.
+          You know NOTHING about the application's source code or internals.
+
+          Read the approved survey from: /tmp/issue-body.txt
+
+          CONTEXT — Previous findings (round 1):
+          ${PREV_FINDINGS}
+          Read the previous finding files to understand what was already reported.
+
+          SETUP:
+          1. Start the dev environment using the command specified in the survey answers
+          2. Wait for it to be ready
+
+          TASKS FOR THIS ROUND:
+          1. Verify fixes — Re-test the issues from previous rounds. If fixed, note it.
+          2. Find new issues — Continue exploring areas not fully covered previously.
+          3. Regression check — Make sure fixes didn't break other things.
+
+          FOR EACH NEW FINDING:
+          Write a markdown file to ${ROUND_DIR}/<NN>-<short-slug>.md using the same template.
+
+          FOR VERIFIED FIXES:
+          Write a file like ${ROUND_DIR}/01-verified-<slug>.md with:
+          # [Verified Fix] Original Finding Title
+
+          ## Status
+          **FIXED** — This issue from round 1 has been resolved.
+
+          ## Verification
+          [Steps taken to verify the fix]
+
+          CONSTRAINTS:
+          - Do NOT read or analyze source code
+          - Do NOT modify any application files
+          - Maximum 20 findings per round
+          - Stop the dev environment when done
+
+          IMPORTANT: Write each file directly using the Write tool.
+          After writing all files, stop the dev environment and output ONLY a JSON summary:
+          {
+            "round": ${ROUND_NUM},
+            "new_findings": N,
+            "verified_fixes": N,
+            "regressions": N,
+            "files": ["${ROUND_DIR}/01-slug.md"]
+          }
+          PROMPT_EOF
+
+          claude -p "$(cat /tmp/claude-rerun-prompt.txt)" --dangerously-skip-permissions \
+            > /tmp/claude-rerun-output.txt 2>&1
+
+          FINDINGS_COUNT=$(find "$ROUND_DIR" -name "*.md" -type f | wc -l | tr -d ' ')
+          echo "✅ Round $ROUND_NUM complete: $FINDINGS_COUNT file(s)"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Commit and push round findings
+        run: |
+          git add "docs/tests/${ISSUE_NUMBER}/"
+          if git diff --cached --quiet; then
+            echo "No new findings to commit"
+          else
+            ROUND_NUM="${{ steps.round.outputs.number }}"
+            git commit -m "test: add blackbox round $ROUND_NUM findings for #$ISSUE_NUMBER"
+            git push
+          fi
+
+      - name: Post round summary comment
+        run: |
+          BRANCH_NAME="${{ steps.issue.outputs.branch }}"
+          ROUND_DIR="${{ steps.round.outputs.dir }}"
+          ROUND_NUM="${{ steps.round.outputs.number }}"
+
+          {
+            echo "## 🔍 Round $ROUND_NUM — Exploratory Testing Results"
+            echo ""
+            echo "**Branch:** \`$BRANCH_NAME\`"
+            echo ""
+            echo "| File | Finding | Severity |"
+            echo "|------|---------|----------|"
+          } > /tmp/round-comment.md
+
+          for finding_file in "$ROUND_DIR"/*.md; do
+            [ -f "$finding_file" ] || continue
+            FILENAME=$(basename "$finding_file")
+            TITLE=$(sed -n 's/^# //p' "$finding_file" | head -1)
+            SEVERITY=$(grep -oP '^\- \*\*Severity:\*\* \K.*' "$finding_file" | head -1)
+            [ -z "$SEVERITY" ] && SEVERITY="--"
+            LINK="$REPO_URL/blob/$BRANCH_NAME/$finding_file"
+            echo "| [$FILENAME]($LINK) | $TITLE | $SEVERITY |" >> /tmp/round-comment.md
+          done
+
+          {
+            echo ""
+            echo "---"
+            echo "**Next steps:**"
+            echo "- Review findings, post comments with feedback"
+            echo "- Add \`ai:blackbox-findings-approved\` to create issues from new findings"
+            echo "- Add \`ai:blackbox-rerun\` for another round after more fixes"
+          } >> /tmp/round-comment.md
+
+          gh issue comment "$ISSUE_NUMBER" --repo "$GH_REPO" --body-file /tmp/round-comment.md
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Remove ai:blackbox-exploring, add ai:blackbox-findings-review
+        run: |
+          gh issue edit "$ISSUE_NUMBER" --repo "$GH_REPO" \
+            --remove-label "ai:blackbox-exploring" || true
+          gh issue edit "$ISSUE_NUMBER" --repo "$GH_REPO" \
+            --add-label "ai:blackbox-findings-review"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Notify Slack - Round Complete
+        uses: slackapi/slack-github-action@v1.27.0
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          ISSUE_URL: ${{ steps.issue.outputs.url }}
+        with:
+          channel-id: ${{ secrets.SLACK_CHANNEL_ID }}
+          payload: |
+            {
+              "thread_ts": "${{ steps.slack-thread.outputs.ts }}",
+              "text": "[Blackbox Rerun] Round ${{ steps.round.outputs.number }} Complete",
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "[Blackbox Rerun] :detective: Round ${{ steps.round.outputs.number }} Complete — awaiting review"
+                  }
+                },
+                {
+                  "type": "context",
+                  "elements": [
+                    {
+                      "type": "mrkdwn",
+                      "text": "Post comments or add `ai:blackbox-findings-approved` to create issues • <${{ env.ISSUE_URL }}|View Issue>"
+                    }
+                  ]
+                }
+              ]
+            }
+
+      - name: Handle failure
+        if: failure()
+        run: |
+          gh issue edit "$ISSUE_NUMBER" --repo "$GH_REPO" \
+            --remove-label "ai:blackbox-exploring" || true
+          gh issue edit "$ISSUE_NUMBER" --repo "$GH_REPO" \
+            --add-label "ai:needs-human-review" || true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Notify Slack - Failure
+        if: failure()
+        uses: slackapi/slack-github-action@v1.27.0
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          WORKFLOW_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        with:
+          channel-id: ${{ secrets.SLACK_CHANNEL_ID }}
+          payload: |
+            {
+              "thread_ts": "${{ steps.slack-thread.outputs.ts }}",
+              "text": "[Blackbox Rerun] Re-exploration Failed",
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "[Blackbox Rerun] :x: Re-exploration Failed"
+                  }
+                },
+                {
+                  "type": "actions",
+                  "elements": [
+                    {
+                      "type": "button",
+                      "text": {
+                        "type": "plain_text",
+                        "text": "View Workflow"
+                      },
+                      "url": "${{ env.WORKFLOW_URL }}",
+                      "style": "danger"
+                    }
+                  ]
+                }
+              ]
+            }

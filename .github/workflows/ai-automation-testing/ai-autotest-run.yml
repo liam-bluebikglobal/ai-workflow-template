@@ -1,0 +1,17 @@
+# ai-autotest-run.yml
+# Pipeline: ai-automation-testing (Phase 2 of 3)
+# Trigger: autotest:run label on issue
+#
+# Flow:
+#   1. Checks out branch with generated tests
+#   2. Installs dependencies
+#   3. Runs test suite with coverage reporting
+#   4. Writes raw results to /tmp/test-run-results.json
+#   5. Sets label: autotest:running
+#   6. Chains to ai-autotest-report job
+#
+# Inputs:
+#   - issue_number: GitHub issue number
+#   - issue_url: GitHub issue URL
+#
+# TODO: Implement workflow

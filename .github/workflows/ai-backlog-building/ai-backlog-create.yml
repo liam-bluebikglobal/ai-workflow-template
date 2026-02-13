@@ -1,0 +1,329 @@
+# .github/workflows/ai-backlog-building/ai-backlog-create.yml
+# Security note: Story file content is read from branch files (not user input).
+# No github.event.issue.* expressions in run: blocks.
+# This workflow uses ONLY shell scripts — no AI invocation.
+name: AI Backlog Create Issues
+
+on:
+  workflow_call:
+    inputs:
+      issue_number:
+        required: true
+        type: number
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  create:
+    name: Create GitHub Issues
+    runs-on: self-hosted
+
+    env:
+      ISSUE_NUMBER: ${{ inputs.issue_number }}
+      GH_REPO: ${{ github.repository }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check for ai:cancel label
+        run: |
+          LABELS=$(gh issue view "$ISSUE_NUMBER" --repo "$GH_REPO" --json labels -q '.labels[].name')
+          if echo "$LABELS" | grep -q "ai:cancel"; then
+            echo "⛔ Pipeline cancelled by human"
+            gh issue comment "$ISSUE_NUMBER" --repo "$GH_REPO" \
+              --body "⛔ Backlog pipeline cancelled — \`ai:cancel\` label detected."
+            exit 0
+          fi
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Get issue details and extract branch
+        id: issue
+        run: |
+          ISSUE_JSON=$(gh issue view "$ISSUE_NUMBER" --repo "$GH_REPO" --json body,url)
+          ISSUE_URL=$(echo "$ISSUE_JSON" | jq -r '.url')
+          echo "url=$ISSUE_URL" >> "$GITHUB_OUTPUT"
+
+          echo "$ISSUE_JSON" | jq -r '.body' > /tmp/issue-body.txt
+
+          source .github/workflows/scripts/lib/pipeline-lib.sh
+          BRANCH_NAME=$(extract_branch_name "$(cat /tmp/issue-body.txt)")
+          echo "branch=$BRANCH_NAME" >> "$GITHUB_OUTPUT"
+
+          if [ -z "$BRANCH_NAME" ]; then
+            echo "❌ No branch name found in issue body"
+            exit 1
+          fi
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Slack thread_ts
+        id: slack-thread
+        run: |
+          source .github/workflows/scripts/lib/pipeline-lib.sh
+          SLACK_THREAD_TS=$(extract_slack_thread_ts "$(cat /tmp/issue-body.txt)")
+          echo "ts=$SLACK_THREAD_TS" >> "$GITHUB_OUTPUT"
+
+      - name: Clean up Phase 2 labels
+        run: |
+          gh issue edit "$ISSUE_NUMBER" --repo "$GH_REPO" \
+            --remove-label "ai:backlog-stories-review" || true
+          gh issue edit "$ISSUE_NUMBER" --repo "$GH_REPO" \
+            --remove-label "ai:backlog-stories-approved" || true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Add ai:backlog-creating label
+        run: |
+          gh issue edit "$ISSUE_NUMBER" --repo "$GH_REPO" --add-label "ai:backlog-creating"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Checkout story branch
+        run: |
+          BRANCH_NAME="${{ steps.issue.outputs.branch }}"
+          git fetch origin "$BRANCH_NAME"
+          git checkout "$BRANCH_NAME"
+
+      - name: Notify Slack - Creating Issues
+        uses: slackapi/slack-github-action@v1.27.0
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          ISSUE_URL: ${{ steps.issue.outputs.url }}
+        with:
+          channel-id: ${{ secrets.SLACK_CHANNEL_ID }}
+          payload: |
+            {
+              "thread_ts": "${{ steps.slack-thread.outputs.ts }}",
+              "text": "[Backlog Create] Creating GitHub Issues",
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "[Backlog Create] :rocket: Creating GitHub issues from approved stories"
+                  }
+                },
+                {
+                  "type": "context",
+                  "elements": [
+                    {
+                      "type": "mrkdwn",
+                      "text": "<${{ env.ISSUE_URL }}|View Backlog Issue>"
+                    }
+                  ]
+                }
+              ]
+            }
+
+      - name: Create GitHub issues from story files
+        id: create
+        run: |
+          STORY_DIR="docs/stories/${ISSUE_NUMBER}"
+          CREATED_COUNT=0
+          FAILED_COUNT=0
+
+          # Initialize summary file
+          echo "" > /tmp/created-issues.txt
+
+          for story_file in "$STORY_DIR"/*.md; do
+            [ -f "$story_file" ] || continue
+            FILENAME=$(basename "$story_file")
+
+            # Extract title (first H1 line)
+            TITLE=$(sed -n 's/^# //p' "$story_file" | head -1)
+            if [ -z "$TITLE" ]; then
+              echo "⚠️ Skipping $FILENAME — no title found"
+              FAILED_COUNT=$((FAILED_COUNT + 1))
+              continue
+            fi
+
+            # Extract type for label (grep the **Type:** field)
+            TYPE=$(grep -oP '^\- \*\*Type:\*\* \K.*' "$story_file" | tr -d ' ' | head -1)
+            if [ -z "$TYPE" ]; then
+              # Fallback: try without leading dash
+              TYPE=$(grep -oP '\*\*Type:\*\* \K\w+' "$story_file" | head -1)
+            fi
+
+            # Build issue body from story content + parent link
+            {
+              cat "$story_file"
+              echo ""
+              echo "---"
+              echo "_Generated from backlog #${ISSUE_NUMBER}_"
+            } > /tmp/story-issue-body.md
+
+            # Create label args
+            LABEL_ARGS=""
+            if [ -n "$TYPE" ]; then
+              # Ensure label exists (create if missing)
+              gh label create "$TYPE" --color "EDEDED" --description "Auto-created from backlog" 2>/dev/null || true
+              LABEL_ARGS="--label $TYPE"
+            fi
+
+            # Create GitHub issue
+            echo "Creating issue: $TITLE"
+            NEW_ISSUE_URL=$(gh issue create \
+              --repo "$GH_REPO" \
+              --title "$TITLE" \
+              --body-file /tmp/story-issue-body.md \
+              $LABEL_ARGS 2>&1) || {
+              echo "⚠️ Failed to create issue for $FILENAME"
+              FAILED_COUNT=$((FAILED_COUNT + 1))
+              continue
+            }
+
+            echo "$FILENAME|$TITLE|$NEW_ISSUE_URL" >> /tmp/created-issues.txt
+            CREATED_COUNT=$((CREATED_COUNT + 1))
+            echo "✅ Created: $NEW_ISSUE_URL"
+          done
+
+          {
+            echo "created=$CREATED_COUNT"
+            echo "failed=$FAILED_COUNT"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "✅ Created $CREATED_COUNT issues ($FAILED_COUNT failed)"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Post summary comment on parent issue
+        run: |
+          CREATED="${{ steps.create.outputs.created }}"
+          FAILED="${{ steps.create.outputs.failed }}"
+
+          {
+            echo "## ✅ Backlog Issues Created"
+            echo ""
+            echo "Created **$CREATED** issues from approved stories."
+            if [ "$FAILED" -gt 0 ]; then
+              echo "**$FAILED** stories failed to create — check workflow logs."
+            fi
+            echo ""
+            echo "| Story File | Issue |"
+            echo "|------------|-------|"
+          } > /tmp/create-summary.md
+
+          while IFS='|' read -r filename title url; do
+            [ -z "$filename" ] && continue
+            echo "| $filename | [$title]($url) |" >> /tmp/create-summary.md
+          done < /tmp/created-issues.txt
+
+          {
+            echo ""
+            echo "---"
+            echo "All approved stories have been converted to GitHub issues."
+          } >> /tmp/create-summary.md
+
+          gh issue comment "$ISSUE_NUMBER" --repo "$GH_REPO" --body-file /tmp/create-summary.md
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Update issue body - mark complete
+        run: |
+          gh issue view "$ISSUE_NUMBER" --repo "$GH_REPO" --json body -q '.body' \
+            > /tmp/current-body.txt
+
+          CURRENT_BODY=$(cat /tmp/current-body.txt)
+
+          # Update pipeline status
+          echo "$CURRENT_BODY" | \
+            sed "s/| 2\. User Stories | .*/| 2. User Stories | ✅ Approved | -- |/" | \
+            sed "s/| 3\. Create Issues | .*/| 3. Create Issues | ✅ Complete | ${{ steps.create.outputs.created }} issues |/" \
+            > /tmp/final-body.md
+
+          gh issue edit "$ISSUE_NUMBER" --repo "$GH_REPO" --body-file /tmp/final-body.md
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Remove ai:backlog-creating, add ai:backlog-complete
+        run: |
+          gh issue edit "$ISSUE_NUMBER" --repo "$GH_REPO" \
+            --remove-label "ai:backlog-creating" || true
+          gh issue edit "$ISSUE_NUMBER" --repo "$GH_REPO" \
+            --add-label "ai:backlog-complete"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Notify Slack - Backlog Complete
+        uses: slackapi/slack-github-action@v1.27.0
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          ISSUE_URL: ${{ steps.issue.outputs.url }}
+        with:
+          channel-id: ${{ secrets.SLACK_CHANNEL_ID }}
+          payload: |
+            {
+              "thread_ts": "${{ steps.slack-thread.outputs.ts }}",
+              "text": "[Backlog Create] Backlog Complete",
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "[Backlog Create] :white_check_mark: Backlog Complete — ${{ steps.create.outputs.created }} issues created"
+                  }
+                },
+                {
+                  "type": "context",
+                  "elements": [
+                    {
+                      "type": "mrkdwn",
+                      "text": "<${{ env.ISSUE_URL }}|View Backlog Issue>"
+                    }
+                  ]
+                }
+              ]
+            }
+
+      - name: Handle failure
+        if: failure()
+        run: |
+          gh issue edit "$ISSUE_NUMBER" --repo "$GH_REPO" \
+            --remove-label "ai:backlog-creating" || true
+          gh issue edit "$ISSUE_NUMBER" --repo "$GH_REPO" \
+            --add-label "ai:needs-human-review" || true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Notify Slack - Failure
+        if: failure()
+        uses: slackapi/slack-github-action@v1.27.0
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          WORKFLOW_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        with:
+          channel-id: ${{ secrets.SLACK_CHANNEL_ID }}
+          payload: |
+            {
+              "thread_ts": "${{ steps.slack-thread.outputs.ts }}",
+              "text": "[Backlog Create] Issue Creation Failed",
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "[Backlog Create] :x: Issue Creation Failed"
+                  }
+                },
+                {
+                  "type": "actions",
+                  "elements": [
+                    {
+                      "type": "button",
+                      "text": {
+                        "type": "plain_text",
+                        "text": "View Workflow"
+                      },
+                      "url": "${{ env.WORKFLOW_URL }}",
+                      "style": "danger"
+                    }
+                  ]
+                }
+              ]
+            }

@@ -1,0 +1,280 @@
+# .github/workflows/ai-design-enhance.yml
+# Security: Comment body fetched via gh API to temp file (not interpolated).
+name: AI Design Feedback
+
+on:
+  workflow_call:
+    inputs:
+      issue_number:
+        required: true
+        type: number
+      comment_id:
+        required: true
+        type: number
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  respond:
+    name: Process Design Feedback
+    runs-on: self-hosted
+    timeout-minutes: 30
+
+    env:
+      ISSUE_NUMBER: ${{ inputs.issue_number }}
+      GH_REPO: ${{ github.repository }}
+      COMMENT_ID: ${{ inputs.comment_id }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Configure git for commits
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+      - name: Check for ai:cancel label
+        run: |
+          LABELS=$(gh issue view "$ISSUE_NUMBER" --repo "$GH_REPO" --json labels -q '.labels[].name')
+          if echo "$LABELS" | grep -q "ai:cancel"; then
+            echo "⛔ Pipeline cancelled"
+            exit 0
+          fi
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Get issue details and extract branch
+        id: issue
+        run: |
+          ISSUE_JSON=$(gh issue view "$ISSUE_NUMBER" --repo "$GH_REPO" --json body,url)
+          ISSUE_URL=$(echo "$ISSUE_JSON" | jq -r '.url')
+          echo "url=$ISSUE_URL" >> "$GITHUB_OUTPUT"
+
+          echo "$ISSUE_JSON" | jq -r '.body' > /tmp/issue-body.txt
+
+          source .github/workflows/scripts/lib/pipeline-lib.sh
+          BRANCH_NAME=$(extract_branch_name "$(cat /tmp/issue-body.txt)")
+          echo "branch=$BRANCH_NAME" >> "$GITHUB_OUTPUT"
+
+          if [ -z "$BRANCH_NAME" ]; then
+            echo "❌ No branch name found in issue body"
+            exit 1
+          fi
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Slack thread_ts
+        id: slack-thread
+        run: |
+          source .github/workflows/scripts/lib/pipeline-lib.sh
+          SLACK_THREAD_TS=$(extract_slack_thread_ts "$(cat /tmp/issue-body.txt)")
+          echo "ts=$SLACK_THREAD_TS" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout feature branch
+        run: |
+          BRANCH_NAME="${{ steps.issue.outputs.branch }}"
+          git fetch origin "$BRANCH_NAME"
+          git checkout "$BRANCH_NAME"
+
+      - name: Get comment body and discussion context
+        run: |
+          gh api "repos/$GH_REPO/issues/comments/$COMMENT_ID" \
+            --jq '.body' > /tmp/human-feedback.txt
+
+          gh issue view "$ISSUE_NUMBER" --repo "$GH_REPO" --json comments \
+            -q '.comments[-5:][].body' > /tmp/discussion-context.txt
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Read current design files
+        id: design-files
+        run: |
+          DESIGN_FILE=$(find docs/plans -name "*_${ISSUE_NUMBER}_*_design.md" -type f 2>/dev/null | head -1)
+          PLAN_FILE=$(find docs/plans -name "*_${ISSUE_NUMBER}_*.md" -not -name "*_design.md" -type f 2>/dev/null | head -1)
+
+          echo "design=$DESIGN_FILE" >> "$GITHUB_OUTPUT"
+          echo "plan=$PLAN_FILE" >> "$GITHUB_OUTPUT"
+
+          if [ -n "$DESIGN_FILE" ]; then
+            cat "$DESIGN_FILE" > /tmp/current-design.txt
+          else
+            echo "(no design file found)" > /tmp/current-design.txt
+          fi
+
+          if [ -n "$PLAN_FILE" ]; then
+            cat "$PLAN_FILE" > /tmp/current-plan.txt
+          else
+            echo "(no plan file found)" > /tmp/current-plan.txt
+          fi
+
+      - name: Notify Slack - Processing Feedback
+        uses: slackapi/slack-github-action@v1.27.0
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          ISSUE_URL: ${{ steps.issue.outputs.url }}
+        with:
+          channel-id: ${{ secrets.SLACK_CHANNEL_ID }}
+          payload: |
+            {
+              "thread_ts": "${{ steps.slack-thread.outputs.ts }}",
+              "text": "[Design] Processing Feedback",
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "[Design] :arrows_counterclockwise: Processing design feedback"
+                  }
+                },
+                {
+                  "type": "context",
+                  "elements": [
+                    {
+                      "type": "mrkdwn",
+                      "text": "Updating design based on review comments • <${{ env.ISSUE_URL }}|View Issue>"
+                    }
+                  ]
+                }
+              ]
+            }
+
+      - name: Run Claude with feedback
+        run: |
+          DESIGN_FILE="${{ steps.design-files.outputs.design }}"
+          PLAN_FILE="${{ steps.design-files.outputs.plan }}"
+
+          cat > /tmp/claude-feedback-prompt.txt << PROMPT_EOF
+          Use the /superpowers:brainstorm skill to update the design based on human feedback.
+
+          Read the current design from: /tmp/current-design.txt
+          Read the current plan from: /tmp/current-plan.txt
+          Read the human feedback from: /tmp/human-feedback.txt
+          Read the discussion context from: /tmp/discussion-context.txt
+
+          Update the design and plan based on this feedback. Be specific about
+          what you changed and why.
+
+          IMPORTANT: Write the updated files directly:
+          - Design: $DESIGN_FILE
+          - Plan: $PLAN_FILE
+
+          After writing both files, output a brief summary of changes (2-5 bullet points).
+          PROMPT_EOF
+
+          claude -p "$(cat /tmp/claude-feedback-prompt.txt)" --dangerously-skip-permissions --max-turns 50 \
+            > /tmp/claude-feedback-output.txt 2>&1
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Commit and push updates
+        run: |
+          git add docs/plans/
+          if git diff --cached --quiet; then
+            echo "No changes to commit"
+          else
+            git commit -m "docs: update design per feedback on #$ISSUE_NUMBER"
+            git push
+            echo "✅ Design updates committed and pushed"
+          fi
+
+      - name: Post reply comment
+        run: |
+          CLAUDE_SUMMARY=$(tail -20 /tmp/claude-feedback-output.txt)
+
+          {
+            echo "## 🔄 Design Updated"
+            echo ""
+            echo "I've updated the design documents based on your feedback:"
+            echo ""
+            echo "$CLAUDE_SUMMARY"
+            echo ""
+            echo "---"
+            echo "Review the updated files on the branch, then either:"
+            echo "- Post more feedback comments"
+            echo "- Add \`ai:design-approved\` to proceed to implementation"
+          } > /tmp/reply-comment.md
+
+          gh issue comment "$ISSUE_NUMBER" --repo "$GH_REPO" --body-file /tmp/reply-comment.md
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Notify Slack - Design Updated
+        uses: slackapi/slack-github-action@v1.27.0
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          ISSUE_URL: ${{ steps.issue.outputs.url }}
+        with:
+          channel-id: ${{ secrets.SLACK_CHANNEL_ID }}
+          payload: |
+            {
+              "thread_ts": "${{ steps.slack-thread.outputs.ts }}",
+              "text": "[Design] Design Updated",
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "[Design] :pencil: Design Updated — responding to feedback"
+                  }
+                },
+                {
+                  "type": "context",
+                  "elements": [
+                    {
+                      "type": "mrkdwn",
+                      "text": "<${{ env.ISSUE_URL }}|View Issue>"
+                    }
+                  ]
+                }
+              ]
+            }
+
+      - name: Handle failure
+        if: failure() || cancelled()
+        run: |
+          gh issue edit "$ISSUE_NUMBER" --repo "$GH_REPO" \
+            --add-label "ai:needs-human-review" || true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Notify Slack - Failure
+        if: failure() || cancelled()
+        uses: slackapi/slack-github-action@v1.27.0
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          WORKFLOW_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        with:
+          channel-id: ${{ secrets.SLACK_CHANNEL_ID }}
+          payload: |
+            {
+              "thread_ts": "${{ steps.slack-thread.outputs.ts }}",
+              "text": "[Design] Feedback Processing Failed",
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "[Design] :x: Feedback Processing Failed"
+                  }
+                },
+                {
+                  "type": "actions",
+                  "elements": [
+                    {
+                      "type": "button",
+                      "text": {
+                        "type": "plain_text",
+                        "text": "View Workflow"
+                      },
+                      "url": "${{ env.WORKFLOW_URL }}",
+                      "style": "danger"
+                    }
+                  ]
+                }
+              ]
+            }

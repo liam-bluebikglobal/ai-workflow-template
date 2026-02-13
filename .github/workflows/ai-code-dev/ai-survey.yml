@@ -1,0 +1,351 @@
+# .github/workflows/ai-survey.yml
+name: AI Survey
+
+on:
+  workflow_call:
+    inputs:
+      issue_number:
+        required: true
+        type: number
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  survey:
+    name: Generate Survey
+    runs-on: self-hosted
+
+    env:
+      ISSUE_NUMBER: ${{ inputs.issue_number }}
+      GH_REPO: ${{ github.repository }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check for ai:cancel label
+        run: |
+          LABELS=$(gh issue view "$ISSUE_NUMBER" --repo "$GH_REPO" --json labels -q '.labels[].name')
+          if echo "$LABELS" | grep -q "ai:cancel"; then
+            echo "⛔ Pipeline cancelled by human"
+            gh issue comment "$ISSUE_NUMBER" --repo "$GH_REPO" \
+              --body "⛔ Pipeline cancelled — \`ai:cancel\` label detected."
+            exit 0
+          fi
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Get issue details
+        id: issue
+        run: |
+          ISSUE_JSON=$(gh issue view "$ISSUE_NUMBER" --repo "$GH_REPO" --json title,body,url)
+          ISSUE_TITLE=$(echo "$ISSUE_JSON" | jq -r '.title')
+          ISSUE_URL=$(echo "$ISSUE_JSON" | jq -r '.url')
+
+          {
+            echo "title<<EOF"
+            echo "$ISSUE_TITLE"
+            echo "EOF"
+            echo "url=$ISSUE_URL"
+          } >> "$GITHUB_OUTPUT"
+
+          # Save body to file for safe handling (never interpolate directly)
+          echo "$ISSUE_JSON" | jq -r '.body' > /tmp/issue-body.txt
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Parse configuration from labels
+        id: config
+        run: |
+          source .github/workflows/scripts/lib/pipeline-lib.sh
+          LABELS=$(gh issue view "$ISSUE_NUMBER" --repo "$GH_REPO" --json labels -q '.labels[].name')
+          {
+            echo "retry_limit=$(parse_retry_limit "$LABELS")"
+            echo "merge_strategy=$(parse_merge_strategy "$LABELS")"
+          } >> "$GITHUB_OUTPUT"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Prepare OPA input
+        run: |
+          source .github/workflows/scripts/lib/pipeline-lib.sh
+          ISSUE_BODY=$(cat /tmp/issue-body.txt)
+          LABELS=$(gh issue view "$ISSUE_NUMBER" --repo "$GH_REPO" --json labels -q '[.labels[].name]')
+          build_survey_opa_input "$ISSUE_TITLE" "$ISSUE_BODY" "$LABELS" > /tmp/survey-input.json
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ISSUE_TITLE: ${{ steps.issue.outputs.title }}
+
+      - name: OPA Policy Check - Survey Entry Gate
+        run: |
+          if ! conftest test /tmp/survey-input.json \
+            --policy policies/survey.rego \
+            --namespace survey \
+            --output json; then
+            echo "❌ OPA policy check failed — issue not suitable for survey"
+            exit 1
+          fi
+          echo "✅ OPA survey entry gate passed"
+
+      - name: Notify Slack - Survey Started
+        id: slack-start
+        uses: slackapi/slack-github-action@v1.27.0
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          ISSUE_URL: ${{ steps.issue.outputs.url }}
+          RETRY_LIMIT: ${{ steps.config.outputs.retry_limit }}
+          ACTOR: ${{ github.actor }}
+          WORKFLOW_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        with:
+          channel-id: ${{ secrets.SLACK_CHANNEL_ID }}
+          payload: |
+            {
+              "text": "Issue #${{ env.ISSUE_NUMBER }}: Survey Started",
+              "blocks": [
+                {
+                  "type": "header",
+                  "text": {
+                    "type": "plain_text",
+                    "text": "Issue #${{ env.ISSUE_NUMBER }}"
+                  }
+                },
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "[Survey 1/N] :mag: Survey Generation Started"
+                  }
+                },
+                {
+                  "type": "section",
+                  "fields": [
+                    {
+                      "type": "mrkdwn",
+                      "text": "*Issue:*\n<${{ env.ISSUE_URL }}|#${{ env.ISSUE_NUMBER }}>"
+                    },
+                    {
+                      "type": "mrkdwn",
+                      "text": "*Retry Limit:*\n${{ env.RETRY_LIMIT }}"
+                    }
+                  ]
+                },
+                {
+                  "type": "context",
+                  "elements": [
+                    {
+                      "type": "mrkdwn",
+                      "text": "Triggered by *${{ env.ACTOR }}* • <${{ env.WORKFLOW_URL }}|View Workflow>"
+                    }
+                  ]
+                }
+              ]
+            }
+
+      - name: Prepare Claude prompt
+        run: |
+          # Save project context
+          cp .claude/CLAUDE.md /tmp/claude-md.txt
+
+          # Build Claude prompt referencing file paths
+          cat > /tmp/claude-prompt.txt << 'PROMPT_EOF'
+          Use the /superpowers:brainstorm skill to generate a structured requirements survey.
+
+          Read the original issue from: /tmp/issue-body.txt
+          Read the project context from: /tmp/claude-md.txt
+          PROMPT_EOF
+
+          {
+            echo "Issue title: $ISSUE_TITLE"
+            echo ""
+          } >> /tmp/claude-prompt.txt
+
+          cat >> /tmp/claude-prompt.txt << 'PROMPT_EOF'
+          Generate a survey with 4-8 targeted questions organized into sections:
+          - Scope (what exactly to build/change)
+          - Technical Constraints (compatibility, performance, dependencies)
+          - Design Preferences (UI/UX choices, patterns to follow)
+
+          Output ONLY valid JSON (no markdown fences, no explanation):
+          {
+            "sections": [
+              {
+                "name": "Scope",
+                "questions": [
+                  {"id": "Q1", "question": "...", "default_answer": "..."}
+                ]
+              }
+            ],
+            "agent_notes": "reasoning about the request"
+          }
+          PROMPT_EOF
+        env:
+          ISSUE_TITLE: ${{ steps.issue.outputs.title }}
+
+      - name: Run Claude survey generation
+        id: claude
+        run: |
+          claude -p "$(cat /tmp/claude-prompt.txt)" --dangerously-skip-permissions \
+            > /tmp/claude-output.txt 2>&1
+
+          # Validate we got JSON output
+          if ! jq empty /tmp/claude-output.txt 2>/dev/null; then
+            # Try extracting JSON from mixed output
+            sed -n '/^{/,/^}/p' /tmp/claude-output.txt > /tmp/claude-json.txt
+            if ! jq empty /tmp/claude-json.txt 2>/dev/null; then
+              echo "⚠️ Could not parse Claude output as JSON"
+              cat /tmp/claude-output.txt
+              cp /tmp/claude-output.txt /tmp/claude-json.txt
+            fi
+          else
+            cp /tmp/claude-output.txt /tmp/claude-json.txt
+          fi
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and update issue body
+        run: |
+          ORIGINAL_BODY=$(cat /tmp/issue-body.txt)
+          SLACK_TS="${{ steps.slack-start.outputs.ts }}"
+
+          # Build survey markdown from Claude output
+          SURVEY_MD=""
+          if jq empty /tmp/claude-json.txt 2>/dev/null; then
+            SURVEY_MD=$(jq -r '
+              .sections[] |
+              "### " + .name + "\n" +
+              (.questions[] |
+                "- **" + .id + ":** " + .question + "\n  **A:** " + .default_answer + "\n")
+            ' /tmp/claude-json.txt 2>/dev/null || echo "")
+
+            AGENT_NOTES=$(jq -r '.agent_notes // ""' /tmp/claude-json.txt 2>/dev/null || echo "")
+          fi
+
+          # If parsing failed, include raw output
+          if [ -z "$SURVEY_MD" ]; then
+            RAW_OUTPUT=$(head -c 5000 /tmp/claude-json.txt)
+            SURVEY_MD=$(printf '*(Survey generation produced non-standard output — see below)*\n\n```\n%s\n```' "$RAW_OUTPUT")
+            AGENT_NOTES=""
+          fi
+
+          # Build the complete issue body
+          {
+            echo "<!-- slack_thread_ts:${SLACK_TS} -->"
+            echo "<!-- pipeline_version:2 -->"
+            echo ""
+            echo "## Pipeline Status"
+            echo "| Phase | Status | Links |"
+            echo "|-------|--------|-------|"
+            echo "| 1. Survey | 🔄 In Review | -- |"
+            echo "| 2. Design | ⏳ Pending | -- |"
+            echo "| 3. Implement | ⏳ Pending | -- |"
+            echo "| 4. PR Review | ⏳ Pending | -- |"
+            echo ""
+            echo "---"
+            echo ""
+            echo "## Original Request"
+            # Preserve original body in blockquote
+            echo "$ORIGINAL_BODY" | sed 's/^/> /'
+            echo ""
+            echo "---"
+            echo ""
+            echo "## Survey"
+            echo ""
+            echo "$SURVEY_MD"
+            if [ -n "$AGENT_NOTES" ]; then
+              echo ""
+              echo "---"
+              echo ""
+              echo "## Agent Notes"
+              echo "$AGENT_NOTES"
+            fi
+          } > /tmp/new-issue-body.md
+
+          # Update the issue body
+          gh issue edit "$ISSUE_NUMBER" --repo "$GH_REPO" --body-file /tmp/new-issue-body.md
+          echo "✅ Issue body updated with survey"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Add ai:survey-review label
+        run: |
+          gh issue edit "$ISSUE_NUMBER" --repo "$GH_REPO" --add-label "ai:survey-review"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Notify Slack - Survey Ready
+        uses: slackapi/slack-github-action@v1.27.0
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          ISSUE_URL: ${{ steps.issue.outputs.url }}
+        with:
+          channel-id: ${{ secrets.SLACK_CHANNEL_ID }}
+          payload: |
+            {
+              "thread_ts": "${{ steps.slack-start.outputs.ts }}",
+              "text": "[Survey] Survey Ready for Review",
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "[Survey 1/N] :clipboard: Survey Generated — awaiting human input"
+                  }
+                },
+                {
+                  "type": "context",
+                  "elements": [
+                    {
+                      "type": "mrkdwn",
+                      "text": "Edit the issue body to fill in answers, then add `ai:survey-enhance` or `ai:survey-approved` label • <${{ env.ISSUE_URL }}|View Issue>"
+                    }
+                  ]
+                }
+              ]
+            }
+
+      - name: Handle failure
+        if: failure() || cancelled()
+        run: |
+          gh issue edit "$ISSUE_NUMBER" --repo "$GH_REPO" \
+            --add-label "ai:needs-human-review" || true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Notify Slack - Failure
+        if: failure() || cancelled()
+        uses: slackapi/slack-github-action@v1.27.0
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          WORKFLOW_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        with:
+          channel-id: ${{ secrets.SLACK_CHANNEL_ID }}
+          payload: |
+            {
+              "thread_ts": "${{ steps.slack-start.outputs.ts }}",
+              "text": "[Survey] Survey Generation Failed",
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "[Survey] :x: Survey Generation Failed"
+                  }
+                },
+                {
+                  "type": "actions",
+                  "elements": [
+                    {
+                      "type": "button",
+                      "text": {
+                        "type": "plain_text",
+                        "text": "View Workflow"
+                      },
+                      "url": "${{ env.WORKFLOW_URL }}",
+                      "style": "danger"
+                    }
+                  ]
+                }
+              ]
+            }

@@ -1,0 +1,17 @@
+# ai-autotest-report.yml
+# Pipeline: ai-automation-testing (Phase 3 of 3)
+# Trigger: Auto-chained from ai-autotest-run
+#
+# Flow:
+#   1. Reads test run results + coverage data
+#   2. Claude generates structured report with coverage delta
+#   3. Writes report to issue body
+#   4. Creates PR if all tests pass
+#   5. Sets label: autotest:complete
+#   6. Notifies Slack with coverage summary
+#
+# Inputs:
+#   - issue_number: GitHub issue number
+#   - issue_url: GitHub issue URL
+#
+# TODO: Implement workflow
